@@ -39,6 +39,7 @@ embedded-io = "0.7.1"
 cortex-m-rt = "0.7.5"
 defmt-rtt = "1.2.0"
 panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+ec21-link = { path = "../ec21-link", features = ["defmt"] }
 
 [lib]
 test = false

@@ -1,0 +1,15 @@
+[package]
+name = "ec21-link"
+version = "0.1.0"
+edition = "2024"
+description = "EC21 <-> STM32 supervisor link: messages and framing (shared by the STM32 firmware and the EC21 board daemon)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+postcard = { version = "1.1", default-features = false }
+heapless = { version = "0.9.4", default-features = false, features = ["serde"] }
+defmt = { version = "1.0", optional = true }
+
+[features]
+defmt = ["dep:defmt", "heapless/defmt"]

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "drivers"]
+members = [".", "drivers", "ec21-link"]
 exclude = ["ble-boot", "ble-test"]
 resolver = "2"
 

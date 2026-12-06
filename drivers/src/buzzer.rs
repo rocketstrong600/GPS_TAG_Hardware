@@ -165,6 +165,20 @@ impl<'d, T: GeneralInstance4Channel> Buzzer<'d, T> {
         self.stop();
     }
 
+    /// Plays an arbitrary frequency (`0` = silence) for `duration_ms`, then stops.
+    pub async fn tone(&mut self, freq_hz: u32, duration_ms: u64) {
+        if freq_hz != 0 {
+            self.pwm.set_frequency(hz(freq_hz));
+            self.pwm
+                .channel(self.channel)
+                .set_duty_cycle_percent(self.duty_percent);
+        } else {
+            self.stop();
+        }
+        Timer::after_millis(duration_ms).await;
+        self.stop();
+    }
+
     pub async fn play(&mut self, song: &Song<'_>) {
         if song.tempo_bpm == 0 {
             return;
