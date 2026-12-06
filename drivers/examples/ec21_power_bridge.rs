@@ -16,6 +16,7 @@
 //!   | 3          | power on (`VBAT` on, `PWRKEY` pulse)                 |
 //!   | 4          | `RESET_N` pulse (300 ms)                             |
 //!   | 5          | `PWRKEY` pulse (750 ms)                              |
+//!   | 6          | send `STM32 LINK TEST\r\n` on `USART6` (link check)  |
 //!
 //!   The firmware clears `EC21_CMD` and increments `EC21_ACK` when done. Entering
 //!   Qualcomm EDL is then: hold `USB_BOOT` at 1.8 V and send command 1.
@@ -68,13 +69,20 @@ async fn main(spawner: Spawner) -> ! {
     info!("EC21 powered; streaming RX lines; commands via EC21_CMD");
 
     let mut modem_rx = b.modem_rx;
+    let mut modem_tx = b.modem_tx;
     let mut line = [0u8; 160];
     let mut line_len = 0usize;
     let mut rx_buf = [0u8; 64];
 
     loop {
         let cmd = EC21_CMD.swap(0, Ordering::AcqRel);
-        if cmd != 0 {
+        if cmd == 6 {
+            info!("cmd: UART link test");
+            if let Err(e) = modem_tx.write(b"STM32 LINK TEST\r\n").await {
+                warn!("USART6 TX failed: {:?}", e);
+            }
+            EC21_ACK.fetch_add(1, Ordering::AcqRel);
+        } else if cmd != 0 {
             run_command(&mut pins, cmd).await;
             EC21_ACK.fetch_add(1, Ordering::AcqRel);
         }
