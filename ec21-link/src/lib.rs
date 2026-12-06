@@ -37,7 +37,7 @@ use heapless::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on incompatible changes; exchanged in the hellos.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// Forwardable AT command the modem relays to Linux (one of the firmware's
 /// built-in names; custom names are rejected).
 pub const AT_COMMAND: &str = "+QFOTADL";
@@ -97,8 +97,10 @@ pub enum Command {
     ImuGuard { check: Check, config: Option<CheckConfig> },
     /// Power-cycle the EC21 if no request arrives for this long (0 disables).
     Watchdog { timeout_s: u16 },
-    /// Cut the EC21's power after the delay (Linux has halted by then).
-    PowerOff { delay_ms: u32 },
+    /// Cut the EC21's power after the delay (by then Linux has shut down
+    /// and the EC21 has powered itself off). With `wake_on_nfc` a phone
+    /// writing the NFC tag powers it back on.
+    PowerOff { delay_ms: u32, wake_on_nfc: bool },
     /// Cut power after the delay, then cold-boot the EC21.
     PowerCycle { delay_ms: u32 },
 }
@@ -194,6 +196,23 @@ pub struct Status {
     /// The STM32 power-cycled the EC21 because the watchdog expired, since
     /// the last hello.
     pub watchdog_fired: bool,
+    /// Why the EC21 last powered on.
+    pub power_on: PowerOn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PowerOn {
+    /// The STM32 started (reset, flashed, battery connected).
+    Start,
+    /// A `PowerCycle` request.
+    Command,
+    /// The watchdog expired.
+    Watchdog,
+    /// A phone wrote the NFC tag while the EC21 was off.
+    Nfc,
+    /// Bench control over SWD.
+    Bench,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

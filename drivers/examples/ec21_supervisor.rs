@@ -14,6 +14,8 @@
 //!
 //! Power: cold-boots the EC21 at start; `Watchdog` power-cycles it if no
 //! request arrives in time; `PowerOff`/`PowerCycle` cut power after a delay.
+//! After `PowerOff` with `wake_on_nfc`, a phone writing the NFC tag powers
+//! the EC21 back on. Hellos report why it last powered on.
 //! The SWD mailbox of `ec21_power_bridge` (`EC21_CMD`/`EC21_ACK`, driven by
 //! `tools/ec21-power.sh`) still works for bench control.
 //!
@@ -28,7 +30,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use defmt::{info, warn};
-use ec21_link::{Check, CheckConfig, Command, Down, ErrorCode, Event, ImuSample, LedMode, MotionPeak, Note, Reply, Status, Up};
+use ec21_link::{Check, CheckConfig, Command, Down, ErrorCode, Event, ImuSample, LedMode, MotionPeak, Note, PowerOn, Reply, Status, Up};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_stm32::gpio::Output;
@@ -109,6 +111,12 @@ static DEVICE_REPLY: Channel<Mutex, Reply, 1> = Channel::new();
 static LAST_REQUEST_MS: AtomicU32 = AtomicU32::new(0);
 static WATCHDOG_S: AtomicU16 = AtomicU16::new(0);
 static WATCHDOG_FIRED: AtomicBool = AtomicBool::new(false);
+/// The STM32 has cut the EC21's power: no link traffic, no events.
+static EC21_OFF: AtomicBool = AtomicBool::new(false);
+/// While off, power the EC21 on when a phone writes the NFC tag.
+static WAKE_ON_NFC: AtomicBool = AtomicBool::new(false);
+/// Why the EC21 last powered on (`PowerOn` as u8).
+static POWER_ON: AtomicU8 = AtomicU8::new(PowerOn::Start as u8);
 
 /// The tune the buzzer task plays; `generation` changes when it is replaced
 /// or stopped.
@@ -147,8 +155,27 @@ fn set_tune(notes: &[Note], repeat: u8, append: bool) -> Reply {
 
 #[derive(Clone, Copy)]
 enum PowerCmd {
-    Off(u32),
+    Off { delay_ms: u32, wake_on_nfc: bool },
     Cycle(u32),
+    /// Power on if off (NFC wake).
+    Wake,
+}
+
+fn power_on_reason() -> PowerOn {
+    match POWER_ON.load(Ordering::Relaxed) {
+        x if x == PowerOn::Command as u8 => PowerOn::Command,
+        x if x == PowerOn::Watchdog as u8 => PowerOn::Watchdog,
+        x if x == PowerOn::Nfc as u8 => PowerOn::Nfc,
+        x if x == PowerOn::Bench as u8 => PowerOn::Bench,
+        _ => PowerOn::Start,
+    }
+}
+
+/// Queues an event for the daemon; dropped while the EC21 is off.
+fn send_event(e: Event) {
+    if !EC21_OFF.load(Ordering::Relaxed) {
+        let _ = UP.try_send(Up::Event(e));
+    }
 }
 
 fn now_ms() -> u32 {
@@ -160,6 +187,7 @@ fn status() -> Status {
         uptime_s: Instant::now().as_secs() as u32,
         watchdog_s: WATCHDOG_S.load(Ordering::Relaxed),
         watchdog_fired: WATCHDOG_FIRED.load(Ordering::Relaxed),
+        power_on: power_on_reason(),
     }
 }
 
@@ -195,6 +223,8 @@ async fn main(spawner: Spawner) -> ! {
         match down {
             Down::Hello { version } => {
                 info!("daemon hello (link v{})", version);
+                // A new daemon numbers its requests afresh.
+                last = None;
                 PAUSED.store(false, Ordering::Relaxed);
                 HELLO_DUE.store(true, Ordering::Relaxed);
             }
@@ -237,8 +267,8 @@ async fn execute(command: Command) -> Reply {
             WATCHDOG_S.store(timeout_s, Ordering::Relaxed);
             Reply::Ok
         }
-        Command::PowerOff { delay_ms } => {
-            POWER.signal(PowerCmd::Off(delay_ms));
+        Command::PowerOff { delay_ms, wake_on_nfc } => {
+            POWER.signal(PowerCmd::Off { delay_ms, wake_on_nfc });
             Reply::Ok
         }
         Command::PowerCycle { delay_ms } => {
@@ -348,9 +378,16 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
     let mut last_traffic = Instant::MIN;
     let mut cmd = [0u8; ec21_link::MAX_FRAME_CHARS + 32];
     loop {
+        if EC21_OFF.load(Ordering::Relaxed) {
+            Timer::after_millis(500).await;
+            continue;
+        }
         if LINK_RESET.swap(false, Ordering::Relaxed) {
             info!("link: waiting for the modem AT port");
             loop {
+                if EC21_OFF.load(Ordering::Relaxed) {
+                    break;
+                }
                 if at(&mut tx, b"AT\r").await == Some(true) {
                     break;
                 }
@@ -427,7 +464,7 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
 #[embassy_executor::task]
 async fn power_task(mut pins: ModemPins) {
     info!("EC21: cold boot");
-    cold_cycle(&mut pins).await;
+    cold_cycle(&mut pins, PowerOn::Start).await;
     loop {
         Timer::after_millis(100).await;
 
@@ -435,9 +472,9 @@ async fn power_task(mut pins: ModemPins) {
         let cmd = EC21_CMD.swap(0, Ordering::AcqRel);
         if cmd != 0 {
             match cmd {
-                1 => cold_cycle(&mut pins).await,
-                2 => pins.power_off(),
-                3 => power_on(&mut pins).await,
+                1 => cold_cycle(&mut pins, PowerOn::Bench).await,
+                2 => power_off(&mut pins, false),
+                3 => power_on(&mut pins, PowerOn::Bench).await,
                 4 => {
                     pins.reset.set_high();
                     Timer::after(RESET_PULSE).await;
@@ -455,17 +492,21 @@ async fn power_task(mut pins: ModemPins) {
 
         if let Some(p) = POWER.try_take() {
             match p {
-                PowerCmd::Off(delay) => {
-                    Timer::after_millis(u64::from(delay)).await;
-                    info!("EC21: power off");
-                    pins.power_off();
-                    WATCHDOG_S.store(0, Ordering::Relaxed);
+                PowerCmd::Off { delay_ms, wake_on_nfc } => {
+                    Timer::after_millis(u64::from(delay_ms)).await;
+                    info!("EC21: power off (wake on NFC: {})", wake_on_nfc);
+                    power_off(&mut pins, wake_on_nfc);
                 }
                 PowerCmd::Cycle(delay) => {
                     Timer::after_millis(u64::from(delay)).await;
                     info!("EC21: power cycle");
-                    cold_cycle(&mut pins).await;
+                    cold_cycle(&mut pins, PowerOn::Command).await;
                 }
+                PowerCmd::Wake if EC21_OFF.load(Ordering::Relaxed) => {
+                    info!("EC21: NFC wake");
+                    power_on(&mut pins, PowerOn::Nfc).await;
+                }
+                PowerCmd::Wake => {}
             }
         }
 
@@ -473,20 +514,28 @@ async fn power_task(mut pins: ModemPins) {
         if wd != 0 && now_ms().wrapping_sub(LAST_REQUEST_MS.load(Ordering::Relaxed)) > u32::from(wd) * 1000 {
             warn!("watchdog: no request for {} s; power-cycling the EC21", wd);
             WATCHDOG_FIRED.store(true, Ordering::Relaxed);
-            cold_cycle(&mut pins).await;
+            cold_cycle(&mut pins, PowerOn::Watchdog).await;
         }
     }
 }
 
-async fn cold_cycle(pins: &mut ModemPins) {
+/// Cuts the EC21's power and stops driving its pins (an unpowered module
+/// must not be fed through its UART).
+fn power_off(pins: &mut ModemPins, wake_on_nfc: bool) {
+    EC21_OFF.store(true, Ordering::Relaxed);
+    WAKE_ON_NFC.store(wake_on_nfc, Ordering::Relaxed);
+    WATCHDOG_S.store(0, Ordering::Relaxed);
     pins.power_off();
-    Timer::after(VBAT_OFF).await;
-    power_on(pins).await;
-    LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
-    LINK_RESET.store(true, Ordering::Relaxed);
+    pins.uart_enable.set_low();
 }
 
-async fn power_on(pins: &mut ModemPins) {
+async fn cold_cycle(pins: &mut ModemPins, reason: PowerOn) {
+    pins.power_off();
+    Timer::after(VBAT_OFF).await;
+    power_on(pins, reason).await;
+}
+
+async fn power_on(pins: &mut ModemPins, reason: PowerOn) {
     pins.uart_enable.set_high();
     pins.uart_dtr.set_low();
     pins.reset.set_low();
@@ -497,6 +546,11 @@ async fn power_on(pins: &mut ModemPins) {
     pins.pwr_key.set_high();
     Timer::after(PWRKEY_PULSE).await;
     pins.pwr_key.set_low();
+    POWER_ON.store(reason as u8, Ordering::Relaxed);
+    WAKE_ON_NFC.store(false, Ordering::Relaxed);
+    EC21_OFF.store(false, Ordering::Relaxed);
+    LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
+    LINK_RESET.store(true, Ordering::Relaxed);
 }
 
 #[embassy_executor::task]
@@ -559,7 +613,7 @@ async fn buzzer_task(mut buzzer: Buzzer<'static, peripherals::TIM3>) {
                     Ok(None) => {
                         buzzer.stop();
                         if pass > 0 || i > 0 {
-                            let _ = UP.try_send(Up::Event(Event::SoundDone));
+                            send_event(Event::SoundDone);
                         }
                         break 'tune;
                     }
@@ -736,13 +790,13 @@ async fn imu_task(mut imu: Bmi160<'static>) {
             let off_rest = norm([acc[0] - rest_acc[0], acc[1] - rest_acc[1], acc[2] - rest_acc[2]]);
             let rotation = norm([gyr[0] - rest_gyr[0], gyr[1] - rest_gyr[1], gyr[2] - rest_gyr[2]]) / 1000;
             if let Some(p) = moved.update(off_rest, rotation) {
-                let _ = UP.try_send(Up::Event(Event::Moved(p)));
+                send_event(Event::Moved(p));
             }
         }
         if shock.config.is_some()
             && let Some(p) = shock.update(norm(acc).abs_diff(1000), norm(gyr) / 1000)
         {
-            let _ = UP.try_send(Up::Event(Event::Shock(p)));
+            send_event(Event::Shock(p));
         }
     }
 }
@@ -779,7 +833,13 @@ async fn nfc_task(mut nfc: St25dv<SoftI2c<'static>>, mut exti10: Peri<'static, p
             }
             Either::Second(Ok(())) => {
                 nfc.clear_pending_rf_write();
-                let _ = UP.try_send(Up::Event(Event::NfcRfWrite));
+                if EC21_OFF.load(Ordering::Relaxed) && WAKE_ON_NFC.load(Ordering::Relaxed) {
+                    // Power on; the event waits in the queue until the link is up.
+                    POWER.signal(PowerCmd::Wake);
+                    let _ = UP.try_send(Up::Event(Event::NfcRfWrite));
+                } else {
+                    send_event(Event::NfcRfWrite);
+                }
             }
             Either::Second(Err(e)) => {
                 warn!("NFC RF-write wait failed: {:?}", e);
