@@ -24,8 +24,9 @@ use gps_tag_drivers::board;
 use {defmt_rtt as _, panic_probe as _};
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     let mut b = board::init();
+    board::spawn_debug_keepalive(&spawner);
 
     let mut cfg = I2cConfig::default();
     cfg.frequency = khz(100);

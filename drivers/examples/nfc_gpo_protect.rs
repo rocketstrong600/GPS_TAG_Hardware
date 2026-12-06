@@ -31,8 +31,9 @@ use {defmt_rtt as _, panic_probe as _};
 const PROTECTED_URL: &str = "https://example.com";
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     let mut b = board::init();
+    board::spawn_debug_keepalive(&spawner);
 
     let Some(mut nfc) = st25dv::run_bringup_test(b.nfc.scl, b.nfc.sda).await else {
         error!("ST25DV16K not detected on PC10/PC11");

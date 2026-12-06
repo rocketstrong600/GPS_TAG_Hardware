@@ -40,6 +40,7 @@ const SSE_URL: &str = "https://ntfy.sh/gps-tag-test-demo/sse";
 #[embassy_executor::main]
 async fn main(spawner: Spawner) -> ! {
     let mut b = board::init();
+    board::spawn_debug_keepalive(&spawner);
 
     let (mut client, mut ppp_ch) = modem::init(&spawner, &mut b.modem_pins, b.modem_tx, b.modem_rx)
         .await

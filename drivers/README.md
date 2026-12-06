@@ -16,6 +16,7 @@
 | `modem::https::sse` | WHATWG SSE over TLS 1.3 | Zero-allocation Server-Sent Events streaming client (`listen`, `listen_once`) with `Last-Event-ID`, `retry:`, `: keepalive`, and automatic cellular reconnect |
 | `modem::sms` | EC21-AU SMS | Text-mode SMS init, send, read (`AT+CMGR`/`AT+CMGL`), `+CMTI` async receiver (`sms::subscribe`), and delete over `DLCI 1` |
 | `modem::status` | EC21-AU Telemetry | Typed battery % / mV (`AT+CBC`), signal dBm (`AT+CSQ`), LTE registration (`AT+CEREG?`), operator (`AT+COPS?`), UTC time (`AT+QLTS=1`), ADC (`AT+QADC`), IMEI/ICCID, and combined `snapshot()` |
+| `modem::voice` | EC21-AU VoLTE + WAV | VoLTE/IMS provisioning, streaming mono 16-bit 8/16 kHz `.wav` from HTTPS/PPP into EC21 `RAM:`/`UFS:` (`AT+QFWRITE`), call pickup detection (`AT+CLCC`), and uplink playback (`AT+QPSND`) |
 | `bmi160` | Bosch `BMI160` | `I2C1` (`PB8`/`PB9` @ `0x68`), 6-axis burst reads, temperature, hardware `AnyMotion`/`NoMotion`/`HighG`/`LowG` interrupts on `INT1` (`PB7`) / `INT2` (`PB6`) |
 | `soft_i2c` | Bit-banged I2C | Open-drain ~100 kHz `embedded_hal::i2c::I2c` on `Flex` pins, clock stretching (5 ms), 9-clock bus recovery, runtime pin swap |
 | `st25dv` | ST `ST25DV16K` | DS10925 Rev 12 compliant EEPROM (4 B page-aligned timeouts), `GPO -> SCL` (`PC10`/`EXTI10`) zero-polling RF-write wake & debounce, generic `watch_rf_write` / `protect_ndef_records_on_rf_write` / `protect_region_on_rf_write`, `RFA1SS` lock, `RF_MNGT_Dyn`, FTM mailbox |
@@ -46,4 +47,5 @@ All examples live in `drivers/examples/` and flash via `probe-rs` (`--probe 0483
 | EC21-AU PPP + GPS | `cargo run -p gps-tag-drivers --example modem_ppp_http` | `460800 bps` PPP DNS + TCP HTTP GET on `DLCI 2` concurrently with 1 Hz GPS on `DLCI 1` |
 | EC21-AU HTTPS (TLS 1.3) | `cargo run -p gps-tag-drivers --example modem_https` | Hardware TRNG + TLS 1.3 HTTPS `GET` (`example.com`) and `POST` JSON telemetry (`httpbin.org`) over PPP |
 | EC21-AU HTTPS SSE | `cargo run -p gps-tag-drivers --example modem_sse` | Persistent TLS 1.3 Server-Sent Events command stream (`ntfy.sh` SSE) with auto-reconnect and `Last-Event-ID` |
+| EC21-AU VoLTE WAV Call | `cargo run -p gps-tag-drivers --example modem_volte_wav` | VoLTE check, streaming/uploading mono 16-bit PCM `.wav` to EC21 `RAM:`, dialing, waiting for pickup (`AT+CLCC`), and playing into call uplink (`AT+QPSND`) |
 | SMS to NFC Tag | `cargo run -p gps-tag-drivers --example sms_to_nfc` | Logs `modem::status` telemetry (battery %/mV, signal, operator), receives SMS (`+CMTI`/`AT+CMGR`), and writes the text to ST25DV16K as an NDEF Text record |

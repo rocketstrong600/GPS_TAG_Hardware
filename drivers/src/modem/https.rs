@@ -91,6 +91,7 @@ pub enum HttpsError {
 
 impl From<reqwless::Error> for HttpsError {
     fn from(e: reqwless::Error) -> Self {
+        defmt::warn!("HTTP/TLS error: {:?}", defmt::Debug2Format(&e));
         match e {
             reqwless::Error::Dns => Self::Dns,
             reqwless::Error::Network(_) => Self::Network,

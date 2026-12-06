@@ -44,6 +44,7 @@
 //! cargo run -p gps-tag-drivers --example modem_ppp_http
 //! cargo run -p gps-tag-drivers --example modem_https
 //! cargo run -p gps-tag-drivers --example modem_sse
+//! cargo run -p gps-tag-drivers --example modem_volte_wav
 //! cargo run -p gps-tag-drivers --example sms_to_nfc
 //! ```
 

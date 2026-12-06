@@ -22,10 +22,12 @@
 //! - [`sms`] — SMS text-mode send, read (`AT+CMGR`/`AT+CMGL`), `+CMTI` receive, and delete
 //! - [`status`] — Battery % / voltage (`AT+CBC`), signal dBm (`AT+CSQ`), LTE registration,
 //!   operator, UTC time, ADC, and SIM/IMEI telemetry
+//! - [`voice`] — VoLTE provisioning, streaming mono 16-bit PCM `.wav` from HTTPS/PPP into EC21
+//!   `RAM:`/`UFS:`, call pickup detection (`AT+CLCC`), and uplink playback (`AT+QPSND`)
 //! - [`commands`] — `atat` command and URC definitions
 //!
 //! See `examples/modem_gps_low_power.rs`, `examples/modem_ppp_http.rs`, `examples/modem_https.rs`,
-//! and `examples/sms_to_nfc.rs`.
+//! `examples/modem_sse.rs`, `examples/modem_volte_wav.rs`, and `examples/sms_to_nfc.rs`.
 
 pub mod cmux;
 pub mod commands;
@@ -35,6 +37,7 @@ pub mod power;
 pub mod ppp;
 pub mod sms;
 pub mod status;
+pub mod voice;
 
 use atat::asynch::{AtatClient, Client};
 use atat::heapless::String;

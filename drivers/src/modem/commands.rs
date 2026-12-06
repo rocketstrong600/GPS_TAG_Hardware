@@ -20,6 +20,17 @@ pub enum Urc {
     HttpGet(HttpGetResult),
     #[at_urc("+QHTTPREADFILE")]
     HttpReadFile(HttpReadFileResult),
+    #[at_urc("+QPSND")]
+    PlaySound(PlaySoundResult),
+}
+
+#[derive(Clone, Debug, AtatResp)]
+pub struct PlaySoundResult {
+    /// `0` = playback finished cleanly.
+    #[at_arg(position = 1)]
+    pub status: u8,
+    #[at_arg(position = 2)]
+    pub extra: Option<u8>,
 }
 
 #[derive(Clone, Debug, AtatResp)]
@@ -417,6 +428,44 @@ pub struct HttpReadFile {
 pub struct DeleteFile {
     #[at_arg(position = 1)]
     pub path: String<24>,
+}
+
+#[derive(Clone, Debug, AtatResp)]
+pub struct FileHandleResp {
+    #[at_arg(position = 1)]
+    pub handle: u32,
+}
+
+/// Opens or creates a file in EC21 `RAM:` or `UFS:` storage (`AT+QFOPEN="<path>",<mode>`).
+/// `mode = 0` read/write (create if missing), `mode = 1` overwrite/create, `mode = 2` read-only.
+#[derive(Clone, AtatCmd)]
+#[at_cmd("+QFOPEN", FileHandleResp, timeout_ms = 2000)]
+pub struct OpenFile {
+    #[at_arg(position = 1)]
+    pub path: String<32>,
+    #[at_arg(position = 2)]
+    pub mode: u8,
+}
+
+/// Closes an open EC21 file handle (`AT+QFCLOSE=<handle>`).
+#[derive(Clone, AtatCmd)]
+#[at_cmd("+QFCLOSE", NoResponse, timeout_ms = 2000)]
+pub struct CloseFile {
+    #[at_arg(position = 1)]
+    pub handle: u32,
+}
+
+/// Hangs up active/ringing voice calls cleanly (`AT+CHUP`), including VoLTE calls.
+#[derive(Clone, AtatCmd)]
+#[at_cmd("+CHUP", NoResponse, timeout_ms = 3000)]
+pub struct HangupCall;
+
+/// Stops active `AT+QPSND` audio playback (`AT+QPSND=0`).
+#[derive(Clone, AtatCmd)]
+#[at_cmd("+QPSND", NoResponse, timeout_ms = 2000)]
+pub struct StopPlaySound {
+    #[at_arg(position = 1)]
+    pub control: u8,
 }
 
 #[derive(Clone, AtatResp)]

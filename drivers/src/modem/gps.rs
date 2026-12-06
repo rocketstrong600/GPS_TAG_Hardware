@@ -203,7 +203,8 @@ async fn ensure_xtra_inner<C: AtatClient>(client: &mut C, apn: &str, force: bool
         warn!("Network UTC time unavailable (AT+QLTS=1 empty); XTRA time not injected");
     }
 
-    // 2. Configure PDP context 2 for modem-internal HTTP download
+    // 2. Configure PDP context 3 for modem-internal HTTP download (keeping CID 1 for PPP and
+    //    CID 2 reserved for VoLTE IMS).
     let mut pdp_type = String::<8>::new();
     let _ = pdp_type.push_str("IP");
     let mut apn_str = String::<32>::new();
@@ -213,7 +214,7 @@ async fn ensure_xtra_inner<C: AtatClient>(client: &mut C, apn: &str, force: bool
     }
     let _ = client
         .send(&SetPdpContext {
-            cid: 2,
+            cid: 3,
             pdp_type,
             apn: apn_str,
         })
@@ -224,11 +225,11 @@ async fn ensure_xtra_inner<C: AtatClient>(client: &mut C, apn: &str, force: bool
     let _ = client
         .send(&SetHttpCtx {
             param: ctx_param,
-            value: 2,
+            value: 3,
         })
         .await;
 
-    if let Err(e) = client.send(&ActivatePdp { cid: 2 }).await {
+    if let Err(e) = client.send(&ActivatePdp { cid: 3 }).await {
         warn!("XTRA PDP activation failed: {:?}", e);
         return;
     }
@@ -307,7 +308,7 @@ async fn ensure_xtra_inner<C: AtatClient>(client: &mut C, apn: &str, force: bool
                             xtra.injected_time.as_str()
                         );
                         if xtra.valid_mins > 0 {
-                            let _ = client.send(&DeactivatePdp { cid: 2 }).await;
+                            let _ = client.send(&DeactivatePdp { cid: 3 }).await;
                             return;
                         }
                         warn!(
@@ -324,7 +325,7 @@ async fn ensure_xtra_inner<C: AtatClient>(client: &mut C, apn: &str, force: bool
         }
     }
 
-    let _ = client.send(&DeactivatePdp { cid: 2 }).await;
+    let _ = client.send(&DeactivatePdp { cid: 3 }).await;
 }
 
 async fn wait_connect(

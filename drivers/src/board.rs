@@ -7,6 +7,7 @@
 //! BMI160 `INT1`/`INT2` EXTI pins (`PB7`/`PB6`), ST25DV16K pins (`PC10`/`PC11`/`EXTI10`), and
 //! holds the MBN52832 BLE chip in reset (`PC2` HIGH) by default.
 
+use embassy_executor::Spawner;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::{Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::mode::{Async, Blocking};
@@ -171,5 +172,25 @@ pub fn init() -> Board {
         flash: p.FLASH,
         vreg_en: Output::new(p.PB14, Level::Low, Speed::Low),
         stm_out_2: Output::new(p.PB13, Level::Low, Speed::Low),
+    }
+}
+
+/// Spawns a tiny background keepalive task in debug builds (`#[cfg(debug_assertions)]`) so the
+/// STM32 never stays in `WFE` sleep long enough to trigger `SwdDpWait` when `NRST` is not wired
+/// to the ST-Link. Compiles to a no-op in `--release` builds.
+#[allow(dead_code, unused_variables)]
+pub fn spawn_debug_keepalive(spawner: &Spawner) {
+    #[cfg(debug_assertions)]
+    if let Ok(token) = debug_keepalive_task() {
+        spawner.spawn(token);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[embassy_executor::task]
+async fn debug_keepalive_task() {
+    loop {
+        embassy_time::Timer::after_micros(200).await;
+        cortex_m::asm::nop();
     }
 }

@@ -857,7 +857,11 @@ async fn handle_ctrl_uih(payload: &[u8]) {
                     let new_dv = (v24 & V24_DV) != 0;
                     let old_dv = st.carrier_dv.swap(new_dv, Ordering::Relaxed);
                     if old_dv && !new_dv {
-                        warn!("CMUX DLCI {} carrier dropped (MSC DV=0)", target_dlci);
+                        if target_dlci == DLCI_PPP {
+                            warn!("CMUX DLCI {} carrier dropped (MSC DV=0)", target_dlci);
+                        } else {
+                            debug!("CMUX DLCI {} carrier dropped (MSC DV=0)", target_dlci);
+                        }
                     }
                 }
             }

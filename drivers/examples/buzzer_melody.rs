@@ -18,8 +18,9 @@ use gps_tag_drivers::buzzer::{Note, songs};
 use {defmt_rtt as _, panic_probe as _};
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     let mut b = board::init();
+    board::spawn_debug_keepalive(&spawner);
 
     info!("Playing CHIRP...");
     b.led.set_high();
