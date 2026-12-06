@@ -49,8 +49,7 @@ use gps_tag_drivers::bmi160::{AccelOdr, AccelRange, BMI160_ADDR, Bmi160};
 use gps_tag_drivers::board;
 use gps_tag_drivers::buzzer::Buzzer;
 use gps_tag_drivers::modem::ModemPins;
-use gps_tag_drivers::soft_i2c::SoftI2c;
-use gps_tag_drivers::st25dv::{self, DEFAULT_I2C_PASSWORD, St25dv};
+use gps_tag_drivers::st25dv::{self, DEFAULT_I2C_PASSWORD};
 use heapless::Vec;
 
 use {defmt_rtt as _, panic_probe as _};
@@ -68,6 +67,12 @@ const RESET_PULSE: Duration = Duration::from_millis(300);
 const AT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Between attempts while the modem's AT port or the daemon is not ready.
 const RETRY: Duration = Duration::from_secs(2);
+/// After a power-off request, the EC21 counts as off once its AT port has
+/// been silent this long (it answers every poll while it runs).
+const OFF_SILENCE_MS: u32 = 5_000;
+/// The EC21 counts as dead (powered itself off unasked, or wedged) when its
+/// AT port has been silent this long; it is then cold-booted.
+const DARK_MS: u32 = 300_000;
 /// Motion guard sampling period.
 const GUARD_PERIOD: Duration = Duration::from_millis(10);
 
@@ -107,7 +112,7 @@ static NFC: Channel<Mutex, Command, 1> = Channel::new();
 static IMU: Channel<Mutex, Command, 1> = Channel::new();
 static DEVICE_REPLY: Channel<Mutex, Reply, 1> = Channel::new();
 
-/// Milliseconds since boot, wrapping (compare with `wrapping_sub`).
+/// Milliseconds since boot, wrapping (compare with `since`).
 static LAST_REQUEST_MS: AtomicU32 = AtomicU32::new(0);
 static WATCHDOG_S: AtomicU16 = AtomicU16::new(0);
 static WATCHDOG_FIRED: AtomicBool = AtomicBool::new(false);
@@ -115,6 +120,13 @@ static WATCHDOG_FIRED: AtomicBool = AtomicBool::new(false);
 static EC21_OFF: AtomicBool = AtomicBool::new(false);
 /// While off, power the EC21 on when a phone writes the NFC tag.
 static WAKE_ON_NFC: AtomicBool = AtomicBool::new(false);
+/// When the modem's AT port last sent anything (ms since boot, wrapping).
+static LAST_AT_MS: AtomicU32 = AtomicU32::new(0);
+/// A power-off or power-cycle request is pending.
+static POWER_BUSY: AtomicBool = AtomicBool::new(false);
+/// The NFC task runs; `NFC_WAKE_READY`: its RF-write interrupt is set up.
+static NFC_PRESENT: AtomicBool = AtomicBool::new(false);
+static NFC_WAKE_READY: AtomicBool = AtomicBool::new(false);
 /// Why the EC21 last powered on (`PowerOn` as u8).
 static POWER_ON: AtomicU8 = AtomicU8::new(PowerOn::Start as u8);
 
@@ -136,20 +148,25 @@ impl Tune {
 /// Replaces the tune (`append`: extends the one playing) and wakes the
 /// buzzer task.
 fn set_tune(notes: &[Note], repeat: u8, append: bool) -> Reply {
-    let r = TUNE.lock(|t| {
+    let (r, new_tune) = TUNE.lock(|t| {
         let mut t = t.borrow_mut();
-        if !(append && t.playing) {
+        let new_tune = !(append && t.playing);
+        if new_tune {
             t.notes.clear();
             t.repeat = repeat;
             t.generation = t.generation.wrapping_add(1);
         }
         if t.notes.extend_from_slice(notes).is_err() {
-            return Reply::Error(ErrorCode::BadRequest);
+            return (Reply::Error(ErrorCode::BadRequest), new_tune);
         }
         t.playing = !t.notes.is_empty();
-        Reply::Ok
+        (Reply::Ok, new_tune)
     });
-    BUZZER.signal(());
+    // An append extends the tune being played; only a new tune (or a stop)
+    // interrupts the player.
+    if new_tune {
+        BUZZER.signal(());
+    }
     r
 }
 
@@ -182,6 +199,13 @@ fn now_ms() -> u32 {
     Instant::now().as_millis() as u32
 }
 
+/// Milliseconds since `t` (a `now_ms()` value), read now; a `t` stored after
+/// the caller's last look at the clock counts as 0, not as a wrapped ~49 days.
+fn since(t: u32) -> u32 {
+    let d = now_ms().wrapping_sub(t);
+    if d > u32::MAX / 2 { 0 } else { d }
+}
+
 fn status() -> Status {
     Status {
         uptime_s: Instant::now().as_secs() as u32,
@@ -209,10 +233,7 @@ async fn main(spawner: Spawner) -> ! {
     cfg.timeout = Duration::from_millis(20);
     let i2c = I2c::new_blocking(b.imu.i2c1, b.imu.scl, b.imu.sda, cfg);
     spawner.spawn(imu_task(Bmi160::new(i2c, BMI160_ADDR)).unwrap());
-    match st25dv::run_bringup_test(b.nfc.scl, b.nfc.sda).await {
-        Some(nfc) => spawner.spawn(nfc_task(nfc, b.nfc.exti10).unwrap()),
-        None => warn!("ST25DV not detected; NFC requests will fail"),
-    }
+    spawner.spawn(nfc_task(b.nfc.scl, b.nfc.sda, b.nfc.exti10).unwrap());
 
     // Requests are handled one at a time; a repeated sequence number gets the
     // cached reply without running the command again.
@@ -268,12 +289,26 @@ async fn execute(command: Command) -> Reply {
             Reply::Ok
         }
         Command::PowerOff { delay_ms, wake_on_nfc } => {
-            POWER.signal(PowerCmd::Off { delay_ms, wake_on_nfc });
-            Reply::Ok
+            if wake_on_nfc && !NFC_WAKE_READY.load(Ordering::Relaxed) {
+                // Nothing could power the EC21 back on.
+                Reply::Error(ErrorCode::Device)
+            } else if POWER_BUSY.swap(true, Ordering::AcqRel) {
+                Reply::Error(ErrorCode::Busy)
+            } else {
+                POWER.signal(PowerCmd::Off { delay_ms, wake_on_nfc });
+                Reply::Ok
+            }
         }
         Command::PowerCycle { delay_ms } => {
-            POWER.signal(PowerCmd::Cycle(delay_ms));
-            Reply::Ok
+            if POWER_BUSY.swap(true, Ordering::AcqRel) {
+                Reply::Error(ErrorCode::Busy)
+            } else {
+                POWER.signal(PowerCmd::Cycle(delay_ms));
+                Reply::Ok
+            }
+        }
+        Command::NfcInfo | Command::NfcRead { .. } | Command::NfcWrite { .. } if !NFC_PRESENT.load(Ordering::Relaxed) => {
+            Reply::Error(ErrorCode::Device)
         }
         c @ (Command::NfcInfo | Command::NfcRead { .. } | Command::NfcWrite { .. }) => device(&NFC, c).await,
         c @ (Command::ImuRead | Command::ImuGuard { .. }) => device(&IMU, c).await,
@@ -282,6 +317,8 @@ async fn execute(command: Command) -> Reply {
 
 /// Passes a command to a device task and waits for its reply.
 async fn device(chan: &Channel<Mutex, Command, 1>, c: Command) -> Reply {
+    // A reply that arrived after an earlier timeout belongs to that command.
+    while DEVICE_REPLY.try_receive().is_ok() {}
     if chan.try_send(c).is_err() {
         return Reply::Error(ErrorCode::Busy);
     }
@@ -325,6 +362,7 @@ async fn rx_task(mut rx: RingBufferedUartRx<'static>) {
 }
 
 async fn handle_line(line: &[u8]) {
+    LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
     if ec21_link::is_down_response(line) {
         match ec21_link::parse_down_response(line) {
             // Never block the receiver (it also delivers AT results); the
@@ -393,6 +431,11 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
                 }
                 Timer::after(RETRY).await;
                 LINK_RESET.store(false, Ordering::Relaxed);
+            }
+            if EC21_OFF.load(Ordering::Relaxed) {
+                // Powered off while waiting: set the port up after power-on.
+                LINK_RESET.store(true, Ordering::Relaxed);
+                continue;
             }
             let _ = at(&mut tx, b"ATE0\r").await;
             let _ = at(&mut tx, b"AT+QURCCFG=\"urcport\",\"usbat\"\r").await;
@@ -465,6 +508,8 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
 async fn power_task(mut pins: ModemPins) {
     info!("EC21: cold boot");
     cold_cycle(&mut pins, PowerOn::Start).await;
+    // A pending power-off: when it was armed, its deadline, and NFC wake.
+    let mut off: Option<(u32, u32, bool)> = None;
     loop {
         Timer::after_millis(100).await;
 
@@ -493,14 +538,15 @@ async fn power_task(mut pins: ModemPins) {
         if let Some(p) = POWER.try_take() {
             match p {
                 PowerCmd::Off { delay_ms, wake_on_nfc } => {
-                    Timer::after_millis(u64::from(delay_ms)).await;
-                    info!("EC21: power off (wake on NFC: {})", wake_on_nfc);
-                    power_off(&mut pins, wake_on_nfc);
+                    info!("EC21: power off within {} ms (wake on NFC: {})", delay_ms, wake_on_nfc);
+                    WATCHDOG_S.store(0, Ordering::Relaxed);
+                    off = Some((now_ms(), delay_ms, wake_on_nfc));
                 }
                 PowerCmd::Cycle(delay) => {
                     Timer::after_millis(u64::from(delay)).await;
                     info!("EC21: power cycle");
                     cold_cycle(&mut pins, PowerOn::Command).await;
+                    POWER_BUSY.store(false, Ordering::Release);
                 }
                 PowerCmd::Wake if EC21_OFF.load(Ordering::Relaxed) => {
                     info!("EC21: NFC wake");
@@ -510,9 +556,32 @@ async fn power_task(mut pins: ModemPins) {
             }
         }
 
+        // Cut the supply once the EC21 has powered itself off (its AT port
+        // went quiet), or at the deadline at the latest.
+        if let Some((armed, deadline, wake)) = off {
+            let elapsed = since(armed);
+            let quiet = since(LAST_AT_MS.load(Ordering::Relaxed));
+            if elapsed >= deadline || quiet >= OFF_SILENCE_MS.min(deadline) {
+                info!("EC21: power off ({} ms after the request, AT quiet {} ms)", elapsed, quiet);
+                power_off(&mut pins, wake);
+                off = None;
+                POWER_BUSY.store(false, Ordering::Release);
+            }
+            continue;
+        }
+
+        if EC21_OFF.load(Ordering::Relaxed) {
+            continue;
+        }
         let wd = WATCHDOG_S.load(Ordering::Relaxed);
-        if wd != 0 && now_ms().wrapping_sub(LAST_REQUEST_MS.load(Ordering::Relaxed)) > u32::from(wd) * 1000 {
+        if wd != 0 && since(LAST_REQUEST_MS.load(Ordering::Relaxed)) > u32::from(wd) * 1000 {
             warn!("watchdog: no request for {} s; power-cycling the EC21", wd);
+            WATCHDOG_FIRED.store(true, Ordering::Relaxed);
+            cold_cycle(&mut pins, PowerOn::Watchdog).await;
+        } else if since(LAST_AT_MS.load(Ordering::Relaxed)) > DARK_MS {
+            // Off without telling us (a failed power-off request) or wedged:
+            // never leave the box dark.
+            warn!("EC21 silent for {} s; cold-booting it", DARK_MS / 1000);
             WATCHDOG_FIRED.store(true, Ordering::Relaxed);
             cold_cycle(&mut pins, PowerOn::Watchdog).await;
         }
@@ -548,6 +617,12 @@ async fn power_on(pins: &mut ModemPins, reason: PowerOn) {
     pins.pwr_key.set_low();
     POWER_ON.store(reason as u8, Ordering::Relaxed);
     WAKE_ON_NFC.store(false, Ordering::Relaxed);
+    // A fresh boot: the game re-arms the watchdog once it runs (a timeout
+    // shorter than the boot would otherwise cycle the EC21 forever), and the
+    // new daemon's hello resumes the link.
+    WATCHDOG_S.store(0, Ordering::Relaxed);
+    PAUSED.store(false, Ordering::Relaxed);
+    LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
     EC21_OFF.store(false, Ordering::Relaxed);
     LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
     LINK_RESET.store(true, Ordering::Relaxed);
@@ -802,10 +877,28 @@ async fn imu_task(mut imu: Bmi160<'static>) {
 }
 
 #[embassy_executor::task]
-async fn nfc_task(mut nfc: St25dv<SoftI2c<'static>>, mut exti10: Peri<'static, peripherals::EXTI10>) {
-    if let Err(e) = nfc.configure_gpo_rf_write(DEFAULT_I2C_PASSWORD) {
-        warn!("ST25DV GPO setup failed: {:?}", e);
+async fn nfc_task(
+    scl: Peri<'static, peripherals::PC10>,
+    sda: Peri<'static, peripherals::PC11>,
+    mut exti10: Peri<'static, peripherals::EXTI10>,
+) {
+    // Bring-up can fail transiently (seen at power-on); without it there is no
+    // NFC and no NFC wake, so keep trying.
+    let mut pins = Some((scl, sda));
+    let mut nfc = loop {
+        // SAFETY: the pins of a failed attempt were dropped with its driver.
+        let (scl, sda) = pins.take().unwrap_or_else(|| unsafe { (peripherals::PC10::steal(), peripherals::PC11::steal()) });
+        if let Some(nfc) = st25dv::run_bringup_test(scl, sda).await {
+            break nfc;
+        }
+        warn!("ST25DV not detected; retrying");
+        Timer::after_secs(2).await;
+    };
+    match nfc.configure_gpo_rf_write(DEFAULT_I2C_PASSWORD) {
+        Ok(()) => NFC_WAKE_READY.store(true, Ordering::Relaxed),
+        Err(e) => warn!("ST25DV GPO setup failed: {:?}; no NFC wake", e),
     }
+    NFC_PRESENT.store(true, Ordering::Relaxed);
     nfc.clear_pending_rf_write();
     loop {
         match select(NFC.receive(), nfc.wait_for_rf_write(&mut exti10)).await {
@@ -829,6 +922,8 @@ async fn nfc_task(mut nfc: St25dv<SoftI2c<'static>>, mut exti10: Peri<'static, p
                     },
                     _ => Reply::Error(ErrorCode::BadRequest),
                 };
+                // Latch an RF write whose interrupt came while this command ran.
+                let _ = nfc.read_dynamic_status();
                 DEVICE_REPLY.send(reply).await;
             }
             Either::Second(Ok(())) => {

@@ -158,6 +158,8 @@ pub struct CheckConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Up {
+    /// Must stay the first variant with `version` first: [`hello_version`]
+    /// reads it from a frame of any link version.
     Hello { version: u8, status: Status },
     Reply { seq: u16, reply: Reply },
     Event(Event),
@@ -406,10 +408,41 @@ pub fn parse_up_argument(arg: &[u8]) -> Result<Up, Error> {
     decode(a)
 }
 
+/// The link version of an upward hello in a forwarded argument, even one
+/// this version cannot decode (to report a firmware/daemon mismatch).
+pub fn hello_version(arg: &[u8]) -> Option<u8> {
+    let mut a = trim(arg);
+    a = a.strip_suffix(&[0]).unwrap_or(a);
+    a = a.strip_prefix(b"\"").unwrap_or(a);
+    a = a.strip_suffix(b"\"").unwrap_or(a);
+    let mut raw = [0u8; MAX_PAYLOAD + 3];
+    let n = b64_decode(trim(a), &mut raw).ok()?;
+    let (body, crc) = raw[..n].split_at(n.checked_sub(2)?);
+    if crc16(body).to_le_bytes() != crc {
+        return None;
+    }
+    // Variant 0 (Hello), then the version byte.
+    match body {
+        [0, version, ..] => Some(*version),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn hello_version_of_any_frame() {
+        let status = Status { uptime_s: 1, watchdog_s: 0, watchdog_fired: false, power_on: PowerOn::Start };
+        let mut cmd = [0u8; 600];
+        let n = up_command(&Up::Hello { version: VERSION, status }, &mut cmd).unwrap();
+        let arg = &cmd[b"AT+QFOTADL=".len()..n - 1];
+        assert_eq!(hello_version(arg), Some(VERSION));
+        let n = up_command(&Up::Poll, &mut cmd).unwrap();
+        assert_eq!(hello_version(&cmd[b"AT+QFOTADL=".len()..n - 1]), None);
+    }
 
     #[test]
     fn crc_check_value() {
