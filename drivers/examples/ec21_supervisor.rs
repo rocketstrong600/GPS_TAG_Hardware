@@ -44,7 +44,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline, with_timeout};
 use gps_tag_drivers::bmi160::{AccelOdr, AccelRange, BMI160_ADDR, Bmi160};
 use gps_tag_drivers::board;
 use gps_tag_drivers::buzzer::Buzzer;
@@ -69,7 +69,10 @@ const AT_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_secs(2);
 /// After a power-off request, the EC21 counts as off once its AT port has
 /// been silent this long (it answers every poll while it runs).
-const OFF_SILENCE_MS: u32 = 5_000;
+const OFF_SILENCE_MS: u32 = 8_000;
+/// ...but never before this long after the request: the rest of Linux's
+/// shutdown (unmount, remount read-only) takes a few seconds.
+const OFF_MIN_MS: u32 = 20_000;
 /// The EC21 counts as dead (powered itself off unasked, or wedged) when its
 /// AT port has been silent this long; it is then cold-booted.
 const DARK_MS: u32 = 300_000;
@@ -108,9 +111,16 @@ static TUNE: BlockingMutex<Mutex, RefCell<Tune>> = BlockingMutex::new(RefCell::n
 /// Buzzer loudness, 0-100.
 static VOLUME: AtomicU8 = AtomicU8::new(100);
 static POWER: Signal<Mutex, PowerCmd> = Signal::new();
-static NFC: Channel<Mutex, Command, 1> = Channel::new();
-static IMU: Channel<Mutex, Command, 1> = Channel::new();
-static DEVICE_REPLY: Channel<Mutex, Reply, 1> = Channel::new();
+/// Device commands and replies carry a request id: a reply that comes after
+/// its command timed out must not answer the next one.
+static NFC: Channel<Mutex, (u32, Command), 1> = Channel::new();
+static IMU: Channel<Mutex, (u32, Command), 1> = Channel::new();
+static DEVICE_REPLY: Channel<Mutex, (u32, Reply), 1> = Channel::new();
+static DEVICE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// A power-off is pending: probe the EC21 with plain `AT` (answered by the
+/// modem itself) instead of link traffic, so a forwarded command left
+/// unanswered by the exiting daemon cannot look like the EC21 powering off.
+static POWERING_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Milliseconds since boot, wrapping (compare with `since`).
 static LAST_REQUEST_MS: AtomicU32 = AtomicU32::new(0);
@@ -316,15 +326,19 @@ async fn execute(command: Command) -> Reply {
 }
 
 /// Passes a command to a device task and waits for its reply.
-async fn device(chan: &Channel<Mutex, Command, 1>, c: Command) -> Reply {
-    // A reply that arrived after an earlier timeout belongs to that command.
+async fn device(chan: &Channel<Mutex, (u32, Command), 1>, c: Command) -> Reply {
     while DEVICE_REPLY.try_receive().is_ok() {}
-    if chan.try_send(c).is_err() {
+    let id = DEVICE_SEQ.fetch_add(1, Ordering::Relaxed);
+    if chan.try_send((id, c)).is_err() {
         return Reply::Error(ErrorCode::Busy);
     }
-    match with_timeout(Duration::from_secs(2), DEVICE_REPLY.receive()).await {
-        Ok(r) => r,
-        Err(_) => Reply::Error(ErrorCode::Device),
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match with_deadline(deadline, DEVICE_REPLY.receive()).await {
+            Ok((rid, r)) if rid == id => return r,
+            Ok(_) => {} // late reply to an earlier command
+            Err(_) => return Reply::Error(ErrorCode::Device),
+        }
     }
 }
 
@@ -446,6 +460,13 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
         // Paused (the daemon is going away): poll slowly. Until a daemon
         // registers again the modem's own +QFOTADL answers ERROR; the next
         // daemon answers with its hello, which resumes the link.
+        // Powering off: send what is queued (the power-off reply), then only
+        // probe that the EC21 is still on.
+        if POWERING_OFF.load(Ordering::Relaxed) && pending.is_none() && UP.is_empty() {
+            let _ = at(&mut tx, b"AT\r").await;
+            Timer::after_secs(1).await;
+            continue;
+        }
         let paused = PAUSED.load(Ordering::Relaxed);
         if paused {
             Timer::after(RETRY).await;
@@ -487,11 +508,14 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
             }
             Some(false) => {
                 // Rejected or no daemon yet: keep it (polls are not worth
-                // keeping) and try again shortly.
+                // keeping) and try again shortly (a paused poll already
+                // waited).
                 if msg != Up::Poll {
                     pending = Some(msg);
                 }
-                Timer::after(RETRY).await;
+                if !paused {
+                    Timer::after(RETRY).await;
+                }
             }
             None => {
                 warn!("link: no AT response; resetting");
@@ -540,6 +564,7 @@ async fn power_task(mut pins: ModemPins) {
                 PowerCmd::Off { delay_ms, wake_on_nfc } => {
                     info!("EC21: power off within {} ms (wake on NFC: {})", delay_ms, wake_on_nfc);
                     WATCHDOG_S.store(0, Ordering::Relaxed);
+                    POWERING_OFF.store(true, Ordering::Relaxed);
                     off = Some((now_ms(), delay_ms, wake_on_nfc));
                 }
                 PowerCmd::Cycle(delay) => {
@@ -561,7 +586,7 @@ async fn power_task(mut pins: ModemPins) {
         if let Some((armed, deadline, wake)) = off {
             let elapsed = since(armed);
             let quiet = since(LAST_AT_MS.load(Ordering::Relaxed));
-            if elapsed >= deadline || quiet >= OFF_SILENCE_MS.min(deadline) {
+            if elapsed >= deadline || (elapsed >= OFF_MIN_MS.min(deadline) && quiet >= OFF_SILENCE_MS.min(deadline)) {
                 info!("EC21: power off ({} ms after the request, AT quiet {} ms)", elapsed, quiet);
                 power_off(&mut pins, wake);
                 off = None;
@@ -592,6 +617,7 @@ async fn power_task(mut pins: ModemPins) {
 /// must not be fed through its UART).
 fn power_off(pins: &mut ModemPins, wake_on_nfc: bool) {
     EC21_OFF.store(true, Ordering::Relaxed);
+    POWERING_OFF.store(false, Ordering::Relaxed);
     WAKE_ON_NFC.store(wake_on_nfc, Ordering::Relaxed);
     WATCHDOG_S.store(0, Ordering::Relaxed);
     pins.power_off();
@@ -622,6 +648,7 @@ async fn power_on(pins: &mut ModemPins, reason: PowerOn) {
     // new daemon's hello resumes the link.
     WATCHDOG_S.store(0, Ordering::Relaxed);
     PAUSED.store(false, Ordering::Relaxed);
+    POWERING_OFF.store(false, Ordering::Relaxed);
     LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
     EC21_OFF.store(false, Ordering::Relaxed);
     LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
@@ -809,7 +836,7 @@ async fn imu_task(mut imu: Bmi160<'static>) {
         } else {
             Some(IMU.receive().await)
         };
-        if let Some(c) = cmd {
+        if let Some((id, c)) = cmd {
             let reply = match c {
                 _ if !ok => Reply::Error(ErrorCode::Device),
                 Command::ImuRead => match imu.read_sample() {
@@ -855,7 +882,7 @@ async fn imu_task(mut imu: Bmi160<'static>) {
                 _ => Reply::Error(ErrorCode::Unsupported),
             };
             ticker.reset();
-            DEVICE_REPLY.send(reply).await;
+            DEVICE_REPLY.send((id, reply)).await;
             continue;
         }
         let Ok(s) = imu.read_sample() else { continue };
@@ -894,15 +921,21 @@ async fn nfc_task(
         warn!("ST25DV not detected; retrying");
         Timer::after_secs(2).await;
     };
-    match nfc.configure_gpo_rf_write(DEFAULT_I2C_PASSWORD) {
-        Ok(()) => NFC_WAKE_READY.store(true, Ordering::Relaxed),
-        Err(e) => warn!("ST25DV GPO setup failed: {:?}; no NFC wake", e),
+    for attempt in 1..=5 {
+        match nfc.configure_gpo_rf_write(DEFAULT_I2C_PASSWORD) {
+            Ok(()) => {
+                NFC_WAKE_READY.store(true, Ordering::Relaxed);
+                break;
+            }
+            Err(e) => warn!("ST25DV GPO setup failed ({}/5): {:?}", attempt, e),
+        }
+        Timer::after_millis(500).await;
     }
     NFC_PRESENT.store(true, Ordering::Relaxed);
     nfc.clear_pending_rf_write();
     loop {
         match select(NFC.receive(), nfc.wait_for_rf_write(&mut exti10)).await {
-            Either::First(c) => {
+            Either::First((id, c)) => {
                 let reply = match c {
                     Command::NfcInfo => match nfc.read_device_info() {
                         Ok(i) => Reply::NfcInfo { uid: i.uid, mem_bytes: i.mem_bytes as u16 },
@@ -924,7 +957,7 @@ async fn nfc_task(
                 };
                 // Latch an RF write whose interrupt came while this command ran.
                 let _ = nfc.read_dynamic_status();
-                DEVICE_REPLY.send(reply).await;
+                DEVICE_REPLY.send((id, reply)).await;
             }
             Either::Second(Ok(())) => {
                 nfc.clear_pending_rf_write();
