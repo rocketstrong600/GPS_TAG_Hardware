@@ -146,6 +146,11 @@ impl<'d, T: GeneralInstance4Channel> Buzzer<'d, T> {
         self
     }
 
+    /// PWM duty for later tones (50 is loudest for a piezo).
+    pub fn set_duty(&mut self, duty_percent: u8) {
+        self.duty_percent = duty_percent.min(100);
+    }
+
     pub fn stop(&mut self) {
         self.pwm.channel(self.channel).set_duty_cycle_fully_off();
     }

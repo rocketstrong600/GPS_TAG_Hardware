@@ -24,13 +24,13 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use defmt::{info, warn};
-use ec21_link::{Command, Down, ErrorCode, Event, ImuSample, LedMode, Note, Reply, Status, Up};
+use ec21_link::{Check, CheckConfig, Command, Down, ErrorCode, Event, ImuSample, LedMode, MotionPeak, Note, Reply, Status, Up};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
-use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::i2c::{Config as I2cConfig, I2c};
 use embassy_stm32::mode::Async;
@@ -39,10 +39,11 @@ use embassy_stm32::time::khz;
 use embassy_stm32::usart::{RingBufferedUartRx, UartTx};
 use embassy_stm32::Peri;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Timer, with_timeout};
-use gps_tag_drivers::bmi160::{AccelOdr, AccelRange, AnyMotionConfig, BMI160_ADDR, Bmi160, IntLatch, IntPin};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
+use gps_tag_drivers::bmi160::{AccelOdr, AccelRange, BMI160_ADDR, Bmi160};
 use gps_tag_drivers::board;
 use gps_tag_drivers::buzzer::Buzzer;
 use gps_tag_drivers::modem::ModemPins;
@@ -65,7 +66,9 @@ const RESET_PULSE: Duration = Duration::from_millis(300);
 const AT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Between attempts while the modem's AT port or the daemon is not ready.
 const RETRY: Duration = Duration::from_secs(2);
-const MOTION_HOLDOFF: Duration = Duration::from_secs(1);
+/// Motion guard sampling period.
+const GUARD_PERIOD: Duration = Duration::from_millis(10);
+
 /// Downward frames only arrive in answers to upward ones, so the STM32 polls:
 /// often while there is traffic, less when idle.
 const POLL_ACTIVE: Duration = Duration::from_millis(50);
@@ -92,7 +95,11 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static GOT_DOWN: AtomicBool = AtomicBool::new(false);
 
 static LED: Signal<Mutex, LedMode> = Signal::new();
-static BUZZER: Signal<Mutex, Option<(Vec<Note, { ec21_link::MAX_NOTES }>, u8)>> = Signal::new();
+/// Wakes (or interrupts) the buzzer task when `TUNE` changes.
+static BUZZER: Signal<Mutex, ()> = Signal::new();
+static TUNE: BlockingMutex<Mutex, RefCell<Tune>> = BlockingMutex::new(RefCell::new(Tune::new()));
+/// Buzzer loudness, 0-100.
+static VOLUME: AtomicU8 = AtomicU8::new(100);
 static POWER: Signal<Mutex, PowerCmd> = Signal::new();
 static NFC: Channel<Mutex, Command, 1> = Channel::new();
 static IMU: Channel<Mutex, Command, 1> = Channel::new();
@@ -102,6 +109,41 @@ static DEVICE_REPLY: Channel<Mutex, Reply, 1> = Channel::new();
 static LAST_REQUEST_MS: AtomicU32 = AtomicU32::new(0);
 static WATCHDOG_S: AtomicU16 = AtomicU16::new(0);
 static WATCHDOG_FIRED: AtomicBool = AtomicBool::new(false);
+
+/// The tune the buzzer task plays; `generation` changes when it is replaced
+/// or stopped.
+struct Tune {
+    notes: Vec<Note, { ec21_link::MAX_TUNE_NOTES }>,
+    repeat: u8,
+    generation: u32,
+    playing: bool,
+}
+
+impl Tune {
+    const fn new() -> Self {
+        Self { notes: Vec::new(), repeat: 0, generation: 0, playing: false }
+    }
+}
+
+/// Replaces the tune (`append`: extends the one playing) and wakes the
+/// buzzer task.
+fn set_tune(notes: &[Note], repeat: u8, append: bool) -> Reply {
+    let r = TUNE.lock(|t| {
+        let mut t = t.borrow_mut();
+        if !(append && t.playing) {
+            t.notes.clear();
+            t.repeat = repeat;
+            t.generation = t.generation.wrapping_add(1);
+        }
+        if t.notes.extend_from_slice(notes).is_err() {
+            return Reply::Error(ErrorCode::BadRequest);
+        }
+        t.playing = !t.notes.is_empty();
+        Reply::Ok
+    });
+    BUZZER.signal(());
+    r
+}
 
 #[derive(Clone, Copy)]
 enum PowerCmd {
@@ -138,7 +180,7 @@ async fn main(spawner: Spawner) -> ! {
     cfg.frequency = khz(100);
     cfg.timeout = Duration::from_millis(20);
     let i2c = I2c::new_blocking(b.imu.i2c1, b.imu.scl, b.imu.sda, cfg);
-    spawner.spawn(imu_task(Bmi160::new(i2c, BMI160_ADDR), b.imu.int1).unwrap());
+    spawner.spawn(imu_task(Bmi160::new(i2c, BMI160_ADDR)).unwrap());
     match st25dv::run_bringup_test(b.nfc.scl, b.nfc.sda).await {
         Some(nfc) => spawner.spawn(nfc_task(nfc, b.nfc.exti10).unwrap()),
         None => warn!("ST25DV not detected; NFC requests will fail"),
@@ -184,18 +226,11 @@ async fn execute(command: Command) -> Reply {
             LED.signal(mode);
             Reply::Ok
         }
-        Command::Beep { freq_hz, ms } => {
-            let mut notes = Vec::new();
-            let _ = notes.push(Note { freq_hz, ms });
-            BUZZER.signal(Some((notes, 0)));
-            Reply::Ok
-        }
-        Command::Melody { notes, repeat } => {
-            BUZZER.signal(Some((notes, repeat)));
-            Reply::Ok
-        }
-        Command::BuzzerStop => {
-            BUZZER.signal(None);
+        Command::Beep { freq_hz, ms } => set_tune(&[Note { freq_hz, ms }], 0, false),
+        Command::Melody { notes, repeat, append } => set_tune(&notes, repeat, append),
+        Command::BuzzerStop => set_tune(&[], 0, false),
+        Command::Volume { percent } => {
+            VOLUME.store(percent.min(100), Ordering::Relaxed);
             Reply::Ok
         }
         Command::Watchdog { timeout_s } => {
@@ -211,7 +246,7 @@ async fn execute(command: Command) -> Reply {
             Reply::Ok
         }
         c @ (Command::NfcInfo | Command::NfcRead { .. } | Command::NfcWrite { .. }) => device(&NFC, c).await,
-        c @ (Command::ImuRead | Command::ImuMotion { .. }) => device(&IMU, c).await,
+        c @ (Command::ImuRead | Command::ImuGuard { .. }) => device(&IMU, c).await,
     }
 }
 
@@ -495,69 +530,219 @@ async fn led_task(mut led: Output<'static>) {
 
 #[embassy_executor::task]
 async fn buzzer_task(mut buzzer: Buzzer<'static, peripherals::TIM3>) {
-    let mut next = None;
     loop {
-        let cmd = match next.take() {
-            Some(c) => c,
-            None => BUZZER.wait().await,
-        };
-        let Some((notes, repeat)) = cmd else {
-            buzzer.stop();
-            continue;
-        };
-        // A new command (melody or stop) interrupts between notes.
-        'play: for _ in 0..=repeat {
-            for n in &notes {
-                if BUZZER.signaled() {
-                    next = Some(BUZZER.wait().await);
-                    break 'play;
+        BUZZER.wait().await;
+        // Play the current tune; a change (new tune, stop) interrupts it,
+        // even mid-note, and starts over with the new one.
+        'tune: loop {
+            let generation = TUNE.lock(|t| t.borrow().generation);
+            let mut pass = 0u8;
+            let mut i = 0;
+            loop {
+                let step = TUNE.lock(|t| {
+                    let mut t = t.borrow_mut();
+                    if t.generation != generation {
+                        return Err(());
+                    }
+                    if i >= t.notes.len() && pass < t.repeat && !t.notes.is_empty() {
+                        pass += 1;
+                        i = 0;
+                    }
+                    let note = t.notes.get(i).copied();
+                    if note.is_none() {
+                        t.playing = false;
+                    }
+                    Ok(note)
+                });
+                match step {
+                    Err(()) => continue 'tune,
+                    Ok(None) => {
+                        buzzer.stop();
+                        if pass > 0 || i > 0 {
+                            let _ = UP.try_send(Up::Event(Event::SoundDone));
+                        }
+                        break 'tune;
+                    }
+                    Ok(Some(n)) => {
+                        buzzer.set_duty(VOLUME.load(Ordering::Relaxed) / 2);
+                        let tone = buzzer.tone(u32::from(n.freq_hz), u64::from(n.ms));
+                        if let Either::Second(()) = select(tone, BUZZER.wait()).await {
+                            buzzer.stop();
+                            continue 'tune;
+                        }
+                        i += 1;
+                    }
                 }
-                buzzer.tone(u32::from(n.freq_hz), u64::from(n.ms)).await;
             }
         }
-        buzzer.stop();
     }
 }
 
+/// One motion guard check: its configuration and trip state.
+struct Guard {
+    config: Option<CheckConfig>,
+    over_since: Option<Instant>,
+    window_end: Option<Instant>,
+    peak: MotionPeak,
+    /// Time and level of the last event.
+    last: Option<(Instant, u8)>,
+}
+
+impl Guard {
+    const fn new() -> Self {
+        Self { config: None, over_since: None, window_end: None, peak: MotionPeak { level: 0, accel_mg: 0, gyro_dps: 0 }, last: None }
+    }
+
+    fn arm(&mut self, config: Option<CheckConfig>) {
+        *self = Self::new();
+        self.config = config.filter(|c| !c.levels.is_empty());
+    }
+
+    /// Highest level reached by these values.
+    fn level(c: &CheckConfig, accel_mg: u16, gyro_dps: u16) -> Option<u8> {
+        c.levels
+            .iter()
+            .rposition(|l| (l.accel_mg != 0 && accel_mg > l.accel_mg) || (l.gyro_dps != 0 && gyro_dps > l.gyro_dps))
+            .map(|i| i as u8)
+    }
+
+    /// Feeds one sample; returns the peaks once the window after a trip closes.
+    fn update(&mut self, accel_mg: u32, gyro_dps: u32) -> Option<MotionPeak> {
+        let c = self.config.as_ref()?;
+        let a = accel_mg.min(u16::MAX.into()) as u16;
+        let g = gyro_dps.min(u16::MAX.into()) as u16;
+        let now = Instant::now();
+        if let Some(end) = self.window_end {
+            self.peak.accel_mg = self.peak.accel_mg.max(a);
+            self.peak.gyro_dps = self.peak.gyro_dps.max(g);
+            if now < end {
+                return None;
+            }
+            self.window_end = None;
+            self.peak.level = Self::level(c, self.peak.accel_mg, self.peak.gyro_dps).unwrap_or(0);
+            self.last = Some((now, self.peak.level));
+            return Some(self.peak);
+        }
+        let Some(level) = Self::level(c, a, g) else {
+            self.over_since = None;
+            return None;
+        };
+        let since = *self.over_since.get_or_insert(now);
+        if (now - since) + GUARD_PERIOD <= Duration::from_millis(c.debounce_ms.into()) {
+            return None;
+        }
+        let allowed = self.last.is_none_or(|(t, l)| now - t >= Duration::from_millis(c.holdoff_ms.into()) || level > l);
+        if allowed {
+            self.window_end = Some(now + Duration::from_millis(c.window_ms.into()));
+            self.peak = MotionPeak { level, accel_mg: a, gyro_dps: g };
+            return self.update(accel_mg, gyro_dps);
+        }
+        None
+    }
+}
+
+fn isqrt(v: u64) -> u32 {
+    if v == 0 {
+        return 0;
+    }
+    let mut x = v;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + v / x) / 2;
+    }
+    x as u32
+}
+
+fn norm(v: [i64; 3]) -> u32 {
+    isqrt(v.iter().map(|c| (c * c) as u64).sum())
+}
+
 #[embassy_executor::task]
-async fn imu_task(mut imu: Bmi160<'static>, mut int1: ExtiInput<'static, Async>) {
-    let ok = imu.init(AccelRange::G4, AccelOdr::Hz50, true).await.is_ok()
-        && imu.configure_int_pins(IntLatch::Ms320).is_ok();
+async fn imu_task(mut imu: Bmi160<'static>) {
+    let ok = imu.init(AccelRange::G16, AccelOdr::Hz200, true).await.is_ok();
     if !ok {
         warn!("BMI160 init failed; IMU requests will fail");
     }
-    let mut last_motion = Instant::MIN;
+    // At-rest reference for the move check: acceleration (mg) and gyro
+    // offset (mdps).
+    let mut rest_acc = [0i64; 3];
+    let mut rest_gyr = [0i64; 3];
+    let mut moved = Guard::new();
+    let mut shock = Guard::new();
+    let mut ticker = Ticker::every(GUARD_PERIOD);
     loop {
-        match select(IMU.receive(), int1.wait_for_rising_edge()).await {
-            Either::First(c) => {
-                let reply = match c {
-                    _ if !ok => Reply::Error(ErrorCode::Device),
-                    Command::ImuRead => match imu.read_sample() {
-                        Ok(s) => Reply::Imu(ImuSample {
-                            accel_mg: s.acc_mg.map(|v| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16),
-                            gyro_ddps: s.gyr_mdps.map(|v| (v / 100).clamp(i16::MIN.into(), i16::MAX.into()) as i16),
-                        }),
-                        Err(_) => Reply::Error(ErrorCode::Device),
-                    },
-                    Command::ImuMotion { enable, threshold_mg } => {
-                        let r = if enable {
-                            imu.enable_any_motion(AnyMotionConfig { threshold_mg, duration_samples: 2, pin: IntPin::Int1 })
-                        } else {
-                            imu.disable_any_motion()
-                        };
-                        if r.is_ok() { Reply::Ok } else { Reply::Error(ErrorCode::Device) }
-                    }
-                    _ => Reply::Error(ErrorCode::Unsupported),
-                };
-                DEVICE_REPLY.send(reply).await;
+        let cmd = if moved.config.is_some() || shock.config.is_some() {
+            match select(IMU.receive(), ticker.next()).await {
+                Either::First(c) => Some(c),
+                Either::Second(()) => None,
             }
-            Either::Second(()) => {
-                let _ = imu.read_int_status();
-                if last_motion.elapsed() >= MOTION_HOLDOFF {
-                    last_motion = Instant::now();
-                    let _ = UP.try_send(Up::Event(Event::Motion));
+        } else {
+            Some(IMU.receive().await)
+        };
+        if let Some(c) = cmd {
+            let reply = match c {
+                _ if !ok => Reply::Error(ErrorCode::Device),
+                Command::ImuRead => match imu.read_sample() {
+                    Ok(s) => Reply::Imu(ImuSample {
+                        accel_mg: s.acc_mg.map(|v| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16),
+                        gyro_ddps: s.gyr_mdps.map(|v| (v / 100).clamp(i16::MIN.into(), i16::MAX.into()) as i16),
+                    }),
+                    Err(_) => Reply::Error(ErrorCode::Device),
+                },
+                Command::ImuGuard { check: Check::Shock, config } => {
+                    shock.arm(config);
+                    Reply::Ok
                 }
+                Command::ImuGuard { check: Check::Move, config } => {
+                    if config.is_none() {
+                        moved.arm(None);
+                        Reply::Ok
+                    } else {
+                        // Average 16 samples (80 ms) as the at-rest reference.
+                        let mut acc = [0i64; 3];
+                        let mut gyr = [0i64; 3];
+                        let mut n = 0;
+                        for _ in 0..16 {
+                            if let Ok(s) = imu.read_sample() {
+                                for k in 0..3 {
+                                    acc[k] += i64::from(s.acc_mg[k]);
+                                    gyr[k] += i64::from(s.gyr_mdps[k]);
+                                }
+                                n += 1;
+                            }
+                            Timer::after_millis(5).await;
+                        }
+                        if n == 0 {
+                            Reply::Error(ErrorCode::Device)
+                        } else {
+                            rest_acc = acc.map(|v| v / n);
+                            rest_gyr = gyr.map(|v| v / n);
+                            moved.arm(config);
+                            Reply::Ok
+                        }
+                    }
+                }
+                _ => Reply::Error(ErrorCode::Unsupported),
+            };
+            ticker.reset();
+            DEVICE_REPLY.send(reply).await;
+            continue;
+        }
+        let Ok(s) = imu.read_sample() else { continue };
+        let acc = s.acc_mg.map(i64::from);
+        let gyr = s.gyr_mdps.map(i64::from);
+        if moved.config.is_some() {
+            let off_rest = norm([acc[0] - rest_acc[0], acc[1] - rest_acc[1], acc[2] - rest_acc[2]]);
+            let rotation = norm([gyr[0] - rest_gyr[0], gyr[1] - rest_gyr[1], gyr[2] - rest_gyr[2]]) / 1000;
+            if let Some(p) = moved.update(off_rest, rotation) {
+                let _ = UP.try_send(Up::Event(Event::Moved(p)));
             }
+        }
+        if shock.config.is_some()
+            && let Some(p) = shock.update(norm(acc).abs_diff(1000), norm(gyr) / 1000)
+        {
+            let _ = UP.try_send(Up::Event(Event::Shock(p)));
         }
     }
 }

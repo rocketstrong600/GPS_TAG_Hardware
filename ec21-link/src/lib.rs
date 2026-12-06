@@ -37,7 +37,7 @@ use heapless::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on incompatible changes; exchanged in the hellos.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 3;
 /// Forwardable AT command the modem relays to Linux (one of the firmware's
 /// built-in names; custom names are rejected).
 pub const AT_COMMAND: &str = "+QFOTADL";
@@ -50,7 +50,12 @@ pub const MAX_FRAME_CHARS: usize = 480;
 pub const MAX_PAYLOAD: usize = MAX_FRAME_CHARS / 4 * 3;
 /// NFC transfers per request.
 pub const NFC_CHUNK: usize = 256;
+/// Notes per [`Command::Melody`] request.
 pub const MAX_NOTES: usize = 32;
+/// Notes the STM32 holds for one tune (sent in chunks of [`MAX_NOTES`]).
+pub const MAX_TUNE_NOTES: usize = 128;
+/// Threshold levels per motion check.
+pub const MAX_LEVELS: usize = 4;
 
 /// EC21 -> STM32.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,15 +79,22 @@ pub enum Command {
     Status,
     Led(LedMode),
     Beep { freq_hz: u16, ms: u16 },
-    /// Play notes in order (`freq_hz` 0 is a rest), `repeat` extra times.
-    Melody { notes: Vec<Note, MAX_NOTES>, repeat: u8 },
+    /// Play notes in order (`freq_hz` 0 is a rest), replacing whatever is
+    /// playing. With `append` the notes extend the tune being played instead
+    /// (a long tune is sent in chunks; `repeat` of the first chunk applies).
+    /// The whole tune plays `repeat` extra times, then [`Event::SoundDone`].
+    Melody { notes: Vec<Note, MAX_NOTES>, repeat: u8, append: bool },
     BuzzerStop,
+    /// Buzzer loudness, 0-100.
+    Volume { percent: u8 },
     NfcInfo,
     NfcRead { addr: u16, len: u16 },
     NfcWrite { addr: u16, data: Vec<u8, NFC_CHUNK> },
     ImuRead,
-    /// Report [`Event::Motion`] when acceleration exceeds the threshold.
-    ImuMotion { enable: bool, threshold_mg: u16 },
+    /// Arm one motion check (`None` disarms it). Arming the move check
+    /// takes the current orientation and gyro offset as the at-rest
+    /// reference, so the board should be still.
+    ImuGuard { check: Check, config: Option<CheckConfig> },
     /// Power-cycle the EC21 if no request arrives for this long (0 disables).
     Watchdog { timeout_s: u16 },
     /// Cut the EC21's power after the delay (Linux has halted by then).
@@ -104,6 +116,40 @@ pub enum LedMode {
 pub struct Note {
     pub freq_hz: u16,
     pub ms: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Check {
+    /// Acceleration away from the at-rest reading (so tilting counts as
+    /// well as shoving), and rotation rate: [`Event::Moved`].
+    Move,
+    /// Acceleration magnitude away from 1 g (an impact, or a drop: free fall
+    /// reads 1000), and rotation rate: [`Event::Shock`].
+    Shock,
+}
+
+/// One threshold level; a level is reached when either value is exceeded
+/// (0 turns that half off).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Level {
+    pub accel_mg: u16,
+    pub gyro_dps: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct CheckConfig {
+    /// Levels, normally ascending; an event reports the highest one reached.
+    pub levels: Vec<Level, MAX_LEVELS>,
+    /// How long a level must stay reached before the check trips (0: one
+    /// sample; samples are 10 ms apart).
+    pub debounce_ms: u16,
+    /// Peaks are collected this long after tripping, then reported.
+    pub window_ms: u16,
+    /// Least time between events, unless a higher level is reached.
+    pub holdoff_ms: u16,
 }
 
 /// STM32 -> EC21.
@@ -161,9 +207,24 @@ pub struct ImuSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Event {
-    Motion,
+    /// The move check tripped (see [`Check::Move`]).
+    Moved(MotionPeak),
+    /// The shock check tripped (see [`Check::Shock`]).
+    Shock(MotionPeak),
     /// A phone wrote the NFC tag.
     NfcRfWrite,
+    /// A tune or beep finished (not stopped or replaced).
+    SoundDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct MotionPeak {
+    /// Highest level reached (index into the check's levels).
+    pub level: u8,
+    /// Peaks over the check's window.
+    pub accel_mg: u16,
+    pub gyro_dps: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,7 +416,7 @@ mod tests {
     fn down_round_trip() {
         let mut notes = Vec::new();
         notes.push(Note { freq_hz: 440, ms: 200 }).unwrap();
-        let msg = Down::Request { seq: 7, command: Command::Melody { notes, repeat: 1 } };
+        let msg = Down::Request { seq: 7, command: Command::Melody { notes, repeat: 1, append: false } };
         let mut line = [0u8; 600];
         let n = down_response(&msg, &mut line).unwrap();
         assert!(line[..n].starts_with(b"+QFOTADL: "));
@@ -381,7 +442,7 @@ mod tests {
 
     #[test]
     fn corruption_detected() {
-        let msg = Up::Event(Event::Motion);
+        let msg = Up::Event(Event::Moved(MotionPeak { level: 1, accel_mg: 300, gyro_dps: 45 }));
         let mut f = [0u8; 64];
         let n = encode(&msg, &mut f).unwrap();
         f[1] = if f[1] == b'A' { b'B' } else { b'A' };
