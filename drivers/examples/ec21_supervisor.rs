@@ -198,9 +198,10 @@ fn power_on_reason() -> PowerOn {
     }
 }
 
-/// Queues an event for the daemon; dropped while the EC21 is off.
+/// Queues an event for the daemon; dropped while the EC21 is off or powering
+/// off (nothing would take it, and it would hold up the power-off probing).
 fn send_event(e: Event) {
-    if !EC21_OFF.load(Ordering::Relaxed) {
+    if !EC21_OFF.load(Ordering::Relaxed) && !POWERING_OFF.load(Ordering::Relaxed) {
         let _ = UP.try_send(Up::Event(e));
     }
 }
@@ -305,6 +306,9 @@ async fn execute(command: Command) -> Reply {
             } else if POWER_BUSY.swap(true, Ordering::AcqRel) {
                 Reply::Error(ErrorCode::Busy)
             } else {
+                // At once, not when the power task picks it up: the link must
+                // not send another forwarded poll after this reply.
+                POWERING_OFF.store(true, Ordering::Release);
                 POWER.signal(PowerCmd::Off { delay_ms, wake_on_nfc });
                 Reply::Ok
             }
@@ -431,6 +435,8 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
     let mut cmd = [0u8; ec21_link::MAX_FRAME_CHARS + 32];
     loop {
         if EC21_OFF.load(Ordering::Relaxed) {
+            // Nothing from before the power-off goes to the next boot.
+            pending = None;
             Timer::after_millis(500).await;
             continue;
         }
@@ -460,9 +466,13 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
         // Paused (the daemon is going away): poll slowly. Until a daemon
         // registers again the modem's own +QFOTADL answers ERROR; the next
         // daemon answers with its hello, which resumes the link.
-        // Powering off: send what is queued (the power-off reply), then only
-        // probe that the EC21 is still on.
-        if POWERING_OFF.load(Ordering::Relaxed) && pending.is_none() && UP.is_empty() {
+        // Powering off: send what is queued (the power-off reply) while the
+        // daemon still answers, then only probe that the EC21 is still on.
+        // Once paused nothing queued can go anyway, and a forwarded poll the
+        // exiting daemon leaves unanswered would look like the EC21 is off.
+        if POWERING_OFF.load(Ordering::Relaxed)
+            && (PAUSED.load(Ordering::Relaxed) || (pending.is_none() && UP.is_empty()))
+        {
             let _ = at(&mut tx, b"AT\r").await;
             Timer::after_secs(1).await;
             continue;
@@ -510,7 +520,7 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
                 // Rejected or no daemon yet: keep it (polls are not worth
                 // keeping) and try again shortly (a paused poll already
                 // waited).
-                if msg != Up::Poll {
+                if msg != Up::Poll && !(POWERING_OFF.load(Ordering::Relaxed) && matches!(msg, Up::Event(_))) {
                     pending = Some(msg);
                 }
                 if !paused {
@@ -882,7 +892,9 @@ async fn imu_task(mut imu: Bmi160<'static>) {
                 _ => Reply::Error(ErrorCode::Unsupported),
             };
             ticker.reset();
-            DEVICE_REPLY.send((id, reply)).await;
+            // Never block: a reply nobody waits for any more can be dropped
+            // (request ids make that safe).
+            let _ = DEVICE_REPLY.try_send((id, reply));
             continue;
         }
         let Ok(s) = imu.read_sample() else { continue };
@@ -957,7 +969,7 @@ async fn nfc_task(
                 };
                 // Latch an RF write whose interrupt came while this command ran.
                 let _ = nfc.read_dynamic_status();
-                DEVICE_REPLY.send((id, reply)).await;
+                let _ = DEVICE_REPLY.try_send((id, reply));
             }
             Either::Second(Ok(())) => {
                 nfc.clear_pending_rf_write();
