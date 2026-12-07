@@ -115,7 +115,10 @@ static POWER: Signal<Mutex, PowerCmd> = Signal::new();
 /// its command timed out must not answer the next one.
 static NFC: Channel<Mutex, (u32, Command), 1> = Channel::new();
 static IMU: Channel<Mutex, (u32, Command), 1> = Channel::new();
-static DEVICE_REPLY: Channel<Mutex, (u32, Reply), 1> = Channel::new();
+/// One reply slot per device task, so a late reply from one can never crowd
+/// out the other's; a newer reply overwrites a stale one.
+static NFC_REPLY: Signal<Mutex, (u32, Reply)> = Signal::new();
+static IMU_REPLY: Signal<Mutex, (u32, Reply)> = Signal::new();
 static DEVICE_SEQ: AtomicU32 = AtomicU32::new(0);
 /// A power-off is pending: probe the EC21 with plain `AT` (answered by the
 /// modem itself) instead of link traffic, so a forwarded command left
@@ -195,6 +198,19 @@ fn power_on_reason() -> PowerOn {
         x if x == PowerOn::Nfc as u8 => PowerOn::Nfc,
         x if x == PowerOn::Bench as u8 => PowerOn::Bench,
         _ => PowerOn::Start,
+    }
+}
+
+/// Drops queued events, keeping replies in order.
+fn drop_queued_events() {
+    let mut keep: Vec<Up, 16> = Vec::new();
+    while let Ok(m) = UP.try_receive() {
+        if !matches!(m, Up::Event(_)) {
+            let _ = keep.push(m);
+        }
+    }
+    for m in keep {
+        let _ = UP.try_send(m);
     }
 }
 
@@ -307,8 +323,10 @@ async fn execute(command: Command) -> Reply {
                 Reply::Error(ErrorCode::Busy)
             } else {
                 // At once, not when the power task picks it up: the link must
-                // not send another forwarded poll after this reply.
+                // not send another forwarded poll after this reply. Queued
+                // events go too (nothing will take them); replies stay.
                 POWERING_OFF.store(true, Ordering::Release);
+                drop_queued_events();
                 POWER.signal(PowerCmd::Off { delay_ms, wake_on_nfc });
                 Reply::Ok
             }
@@ -324,21 +342,21 @@ async fn execute(command: Command) -> Reply {
         Command::NfcInfo | Command::NfcRead { .. } | Command::NfcWrite { .. } if !NFC_PRESENT.load(Ordering::Relaxed) => {
             Reply::Error(ErrorCode::Device)
         }
-        c @ (Command::NfcInfo | Command::NfcRead { .. } | Command::NfcWrite { .. }) => device(&NFC, c).await,
-        c @ (Command::ImuRead | Command::ImuGuard { .. }) => device(&IMU, c).await,
+        c @ (Command::NfcInfo | Command::NfcRead { .. } | Command::NfcWrite { .. }) => device(&NFC, &NFC_REPLY, c).await,
+        c @ (Command::ImuRead | Command::ImuGuard { .. }) => device(&IMU, &IMU_REPLY, c).await,
     }
 }
 
 /// Passes a command to a device task and waits for its reply.
-async fn device(chan: &Channel<Mutex, (u32, Command), 1>, c: Command) -> Reply {
-    while DEVICE_REPLY.try_receive().is_ok() {}
+async fn device(chan: &Channel<Mutex, (u32, Command), 1>, reply: &Signal<Mutex, (u32, Reply)>, c: Command) -> Reply {
+    reply.reset();
     let id = DEVICE_SEQ.fetch_add(1, Ordering::Relaxed);
     if chan.try_send((id, c)).is_err() {
         return Reply::Error(ErrorCode::Busy);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match with_deadline(deadline, DEVICE_REPLY.receive()).await {
+        match with_deadline(deadline, reply.wait()).await {
             Ok((rid, r)) if rid == id => return r,
             Ok(_) => {} // late reply to an earlier command
             Err(_) => return Reply::Error(ErrorCode::Device),
@@ -529,7 +547,7 @@ async fn tx_task(mut tx: UartTx<'static, Async>) {
             }
             None => {
                 warn!("link: no AT response; resetting");
-                if msg != Up::Poll {
+                if msg != Up::Poll && !(POWERING_OFF.load(Ordering::Relaxed) && matches!(msg, Up::Event(_))) {
                     pending = Some(msg);
                 }
                 LINK_RESET.store(true, Ordering::Relaxed);
@@ -628,6 +646,8 @@ async fn power_task(mut pins: ModemPins) {
 fn power_off(pins: &mut ModemPins, wake_on_nfc: bool) {
     EC21_OFF.store(true, Ordering::Relaxed);
     POWERING_OFF.store(false, Ordering::Relaxed);
+    // Nothing queued for this session reaches the next one.
+    while UP.try_receive().is_ok() {}
     WAKE_ON_NFC.store(wake_on_nfc, Ordering::Relaxed);
     WATCHDOG_S.store(0, Ordering::Relaxed);
     pins.power_off();
@@ -892,9 +912,7 @@ async fn imu_task(mut imu: Bmi160<'static>) {
                 _ => Reply::Error(ErrorCode::Unsupported),
             };
             ticker.reset();
-            // Never block: a reply nobody waits for any more can be dropped
-            // (request ids make that safe).
-            let _ = DEVICE_REPLY.try_send((id, reply));
+            IMU_REPLY.signal((id, reply));
             continue;
         }
         let Ok(s) = imu.read_sample() else { continue };
@@ -969,7 +987,7 @@ async fn nfc_task(
                 };
                 // Latch an RF write whose interrupt came while this command ran.
                 let _ = nfc.read_dynamic_status();
-                let _ = DEVICE_REPLY.try_send((id, reply));
+                NFC_REPLY.signal((id, reply));
             }
             Either::Second(Ok(())) => {
                 nfc.clear_pending_rf_write();
