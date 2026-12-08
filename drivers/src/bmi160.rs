@@ -357,6 +357,16 @@ impl<'d> Bmi160<'d> {
         Ok(())
     }
 
+    /// Puts the accelerometer and gyroscope into suspend mode (a few uA).
+    /// `init` brings them back.
+    pub async fn suspend(&mut self) -> Result<(), Error> {
+        self.write_reg(reg::CMD, cmd::GYR_PMU_SUSPEND)?;
+        Timer::after_millis(5).await;
+        self.write_reg(reg::CMD, cmd::ACC_PMU_SUSPEND)?;
+        Timer::after_millis(5).await;
+        Ok(())
+    }
+
     pub fn set_accel_config(&mut self, range: AccelRange, odr: AccelOdr) -> Result<(), Error> {
         self.write_reg(reg::ACC_CONF, 0x20 | (odr as u8))?;
         self.write_reg(reg::ACC_RANGE, range.reg_val())?;

@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use defmt::{info, warn};
 use ec21_link::{Check, CheckConfig, Command, Down, ErrorCode, Event, ImuSample, LedMode, MotionPeak, Note, PowerOn, Reply, Status, Up};
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_stm32::gpio::Output;
 use embassy_stm32::i2c::{Config as I2cConfig, I2c};
 use embassy_stm32::mode::Async;
@@ -105,6 +105,12 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static GOT_DOWN: AtomicBool = AtomicBool::new(false);
 
 static LED: Signal<Mutex, LedMode> = Signal::new();
+/// The LED while the EC21 is off: a short blip shows the STM32 is alive.
+const LED_OFF_MODE: LedMode = LedMode::Blink { on_ms: 20, off_ms: 4980 };
+const LED_DEFAULT: LedMode = LedMode::Blink { on_ms: 500, off_ms: 500 };
+/// true: the EC21 is off, so disarm the guards and suspend the IMU;
+/// false: it is on again, so bring the IMU back.
+static IMU_SLEEP: Signal<Mutex, bool> = Signal::new();
 /// Wakes (or interrupts) the buzzer task when `TUNE` changes.
 static BUZZER: Signal<Mutex, ()> = Signal::new();
 static TUNE: BlockingMutex<Mutex, RefCell<Tune>> = BlockingMutex::new(RefCell::new(Tune::new()));
@@ -652,6 +658,9 @@ fn power_off(pins: &mut ModemPins, wake_on_nfc: bool) {
     WATCHDOG_S.store(0, Ordering::Relaxed);
     pins.power_off();
     pins.uart_enable.set_low();
+    // Save the battery while waiting: no heartbeat blinking, no IMU polling.
+    LED.signal(LED_OFF_MODE);
+    IMU_SLEEP.signal(true);
 }
 
 async fn cold_cycle(pins: &mut ModemPins, reason: PowerOn) {
@@ -683,12 +692,14 @@ async fn power_on(pins: &mut ModemPins, reason: PowerOn) {
     EC21_OFF.store(false, Ordering::Relaxed);
     LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
     LINK_RESET.store(true, Ordering::Relaxed);
+    LED.signal(LED_DEFAULT);
+    IMU_SLEEP.signal(false);
 }
 
 #[embassy_executor::task]
 async fn led_task(mut led: Output<'static>) {
     // Blinking slowly by default shows the firmware is alive.
-    let mut mode = LedMode::Blink { on_ms: 500, off_ms: 500 };
+    let mut mode = LED_DEFAULT;
     loop {
         match mode {
             LedMode::Off => {
@@ -846,7 +857,7 @@ fn norm(v: [i64; 3]) -> u32 {
 
 #[embassy_executor::task]
 async fn imu_task(mut imu: Bmi160<'static>) {
-    let ok = imu.init(AccelRange::G16, AccelOdr::Hz200, true).await.is_ok();
+    let mut ok = imu.init(AccelRange::G16, AccelOdr::Hz200, true).await.is_ok();
     if !ok {
         warn!("BMI160 init failed; IMU requests will fail");
     }
@@ -858,13 +869,36 @@ async fn imu_task(mut imu: Bmi160<'static>) {
     let mut shock = Guard::new();
     let mut ticker = Ticker::every(GUARD_PERIOD);
     loop {
-        let cmd = if moved.config.is_some() || shock.config.is_some() {
-            match select(IMU.receive(), ticker.next()).await {
-                Either::First(c) => Some(c),
-                Either::Second(()) => None,
+        let guarded = moved.config.is_some() || shock.config.is_some();
+        let tick = async {
+            if guarded {
+                ticker.next().await
+            } else {
+                core::future::pending().await
             }
-        } else {
-            Some(IMU.receive().await)
+        };
+        let woke = select3(IMU.receive(), tick, IMU_SLEEP.wait()).await;
+        let cmd = match woke {
+            Either3::First(c) => Some(c),
+            Either3::Second(()) => None,
+            Either3::Third(true) => {
+                // The EC21 is off: nobody hears guard events, and its next
+                // boot arms them again if it wants them.
+                moved.arm(None);
+                shock.arm(None);
+                if imu.suspend().await.is_err() {
+                    warn!("BMI160 suspend failed");
+                }
+                continue;
+            }
+            Either3::Third(false) => {
+                ok = imu.init(AccelRange::G16, AccelOdr::Hz200, true).await.is_ok();
+                if !ok {
+                    warn!("BMI160 init failed after wake; IMU requests will fail");
+                }
+                ticker.reset();
+                continue;
+            }
         };
         if let Some((id, c)) = cmd {
             let reply = match c {
