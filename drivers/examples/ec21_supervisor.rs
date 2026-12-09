@@ -182,9 +182,11 @@ impl Tone {
 /// or stopped.
 struct Tune {
     steps: Vec<Tone, MAX_TUNE_NOTES>,
-    /// `Some`: mixed (all voices, this waveform, on the ultrasonic carrier);
-    /// `None`: one voice as a plain PWM tone.
-    wave: Option<Wave>,
+    /// Mixed (all voices, `wave`, on the ultrasonic carrier), or one voice
+    /// as a plain PWM tone. (Not an `Option<Wave>`: an all-zero `Tune` stays
+    /// in .bss rather than taking its size in flash as well.)
+    mixed: bool,
+    wave: Wave,
     repeat: u8,
     generation: u32,
     playing: bool,
@@ -192,7 +194,7 @@ struct Tune {
 
 impl Tune {
     const fn new() -> Self {
-        Self { steps: Vec::new(), wave: None, repeat: 0, generation: 0, playing: false }
+        Self { steps: Vec::new(), mixed: false, wave: Wave::Square, repeat: 0, generation: 0, playing: false }
     }
 }
 
@@ -204,10 +206,11 @@ fn set_tune(steps: &[Tone], wave: Option<Wave>, repeat: u8, append: bool) -> Rep
         let new_tune = !(append && t.playing);
         if new_tune {
             t.steps.clear();
-            t.wave = wave;
+            t.mixed = wave.is_some();
+            t.wave = wave.unwrap_or(Wave::Square);
             t.repeat = repeat;
             t.generation = t.generation.wrapping_add(1);
-        } else if t.wave != wave {
+        } else if t.mixed.then_some(t.wave) != wave {
             return (Reply::Error(ErrorCode::BadRequest), false);
         }
         if t.steps.extend_from_slice(steps).is_err() {
@@ -832,7 +835,7 @@ async fn buzzer_task(mut buzzer: Buzzer<'static, peripherals::TIM3>, mut dma: (D
         'tune: loop {
             let (generation, wave) = TUNE.lock(|t| {
                 let t = t.borrow();
-                (t.generation, t.wave)
+                (t.generation, t.mixed.then_some(t.wave))
             });
             let mut cursor = Cursor { generation, pass: 0, i: 0 };
             let played = match wave {

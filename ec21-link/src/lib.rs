@@ -54,9 +54,10 @@ pub const NFC_CHUNK: usize = 256;
 pub const MAX_NOTES: usize = 32;
 /// Notes (or mixed steps) the STM32 holds for one tune (sent in chunks of
 /// [`MAX_NOTES`] or [`MAX_STEPS`]).
-pub const MAX_TUNE_NOTES: usize = 1024;
-/// Steps per [`Command::Mix`] request.
-pub const MAX_STEPS: usize = 16;
+pub const MAX_TUNE_NOTES: usize = 8192;
+/// Most steps per [`Command::Mix`] request. A full request of large steps
+/// does not fit in a frame: senders add steps while [`encode`] succeeds.
+pub const MAX_STEPS: usize = 48;
 /// Voices sounding at once in a mixed tune.
 pub const MAX_VOICES: usize = 4;
 /// Threshold levels per motion check.
@@ -506,8 +507,9 @@ mod tests {
     }
 
     #[test]
-    fn largest_mix_request_fits() {
-        let step = Step { freqs: Vec::from_slice(&[u16::MAX; MAX_VOICES]).unwrap(), ms: u16::MAX };
+    fn full_mix_request_of_two_voice_steps_fits() {
+        // Two voices around 1 kHz, sixteenth notes: what packs a request.
+        let step = Step { freqs: Vec::from_slice(&[16383, 16383]).unwrap(), ms: 127 };
         let mut steps = Vec::new();
         while steps.push(step.clone()).is_ok() {}
         let msg = Down::Request { seq: 65535, command: Command::Mix { steps, wave: Wave::Sine, repeat: 255, append: true } };
