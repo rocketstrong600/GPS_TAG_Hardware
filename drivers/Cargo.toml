@@ -5,7 +5,7 @@ edition = "2024"
 description = "Hardware drivers and board support package for the STM32F412RG GPS Tag (EC21-AU, BMI160, ST25DV16K, SoftI2C, PWM buzzer)"
 
 [dependencies]
-embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32f412rg", "time-driver-tim4", "memory-x", "exti", "chrono"] }
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32f412rg", "time-driver-tim4", "memory-x", "exti", "chrono", "unstable-pac"] }
 embassy-sync = { version = "0.8.0", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }

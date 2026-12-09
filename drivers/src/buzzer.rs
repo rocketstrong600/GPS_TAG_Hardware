@@ -155,6 +155,16 @@ impl<'d, T: GeneralInstance4Channel> Buzzer<'d, T> {
         self.pwm.channel(self.channel).set_duty_cycle_fully_off();
     }
 
+    /// Runs the timer as a fixed PWM carrier at `freq_hz` with the output
+    /// off, for sample playback (the caller feeds the compare register, e.g.
+    /// by DMA on the update event). Returns the duty range: 0 is off, the
+    /// returned value is fully on.
+    pub fn carrier(&mut self, freq_hz: u32) -> u32 {
+        self.pwm.set_frequency(hz(freq_hz));
+        self.stop();
+        self.pwm.max_duty_cycle()
+    }
+
     #[allow(dead_code)]
     pub async fn beep(&mut self, note: Note, duration_ms: u64) {
         let freq = note.freq_hz();

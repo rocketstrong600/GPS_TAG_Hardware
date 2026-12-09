@@ -27,6 +27,7 @@ bind_interrupts!(struct Irqs {
     USART6 => usart::InterruptHandler<peripherals::USART6>;
     DMA2_STREAM6 => embassy_stm32::dma::InterruptHandler<peripherals::DMA2_CH6>;
     DMA2_STREAM2 => embassy_stm32::dma::InterruptHandler<peripherals::DMA2_CH2>;
+    DMA1_STREAM2 => embassy_stm32::dma::InterruptHandler<peripherals::DMA1_CH2>;
     EXTI9_5 => embassy_stm32::exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI9_5>;
     RNG => rng::InterruptHandler<peripherals::RNG>;
 });
@@ -58,6 +59,8 @@ pub struct NfcPins {
 pub struct Board {
     pub led: Output<'static>,
     pub buzzer: Buzzer<'static, peripherals::TIM3>,
+    /// DMA channel and request for `TIM3_UP` (the buzzer's sample stream).
+    pub buzzer_dma: (embassy_stm32::dma::Channel<'static>, embassy_stm32::dma::Request),
     #[allow(dead_code)]
     pub rng: Rng<'static, peripherals::RNG>,
     pub modem_pins: ModemPins,
@@ -118,6 +121,8 @@ pub fn init() -> Board {
         Default::default(),
     );
     let buzzer = Buzzer::new(spkr_pwm, Channel::Ch1);
+    let buzzer_request = embassy_stm32::timer::UpDma::<peripherals::TIM3>::request(&*p.DMA1_CH2);
+    let buzzer_dma = (embassy_stm32::dma::Channel::new(p.DMA1_CH2, Irqs), buzzer_request);
 
     let modem_pins = ModemPins {
         ap_ready: Output::new(p.PB0, Level::Low, Speed::Low),
@@ -148,6 +153,7 @@ pub fn init() -> Board {
     Board {
         led,
         buzzer,
+        buzzer_dma,
         rng,
         modem_pins,
         modem_tx,

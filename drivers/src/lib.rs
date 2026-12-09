@@ -54,6 +54,7 @@ pub mod bmi160;
 pub mod board;
 pub mod buzzer;
 pub mod i2c_scanner;
+pub mod mixer;
 pub mod modem;
 pub mod soft_i2c;
 pub mod st25dv;

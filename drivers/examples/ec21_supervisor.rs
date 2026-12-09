@@ -30,7 +30,8 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use defmt::{info, warn};
-use ec21_link::{Check, CheckConfig, Command, Down, ErrorCode, Event, ImuSample, LedMode, MotionPeak, Note, PowerOn, Reply, Status, Up};
+use ec21_link::{Check, CheckConfig, Command, Down, ErrorCode, Event, ImuSample, LedMode, MotionPeak, PowerOn, Reply, Status, Up};
+use ec21_link::{MAX_NOTES, MAX_STEPS, MAX_TUNE_NOTES, MAX_VOICES, Wave as LinkWave};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_stm32::gpio::Output;
@@ -40,6 +41,8 @@ use embassy_stm32::peripherals;
 use embassy_stm32::time::khz;
 use embassy_stm32::usart::{RingBufferedUartRx, UartTx};
 use embassy_stm32::Peri;
+use embassy_stm32::dma::{Channel as DmaChannel, Request as DmaRequest, TransferOptions, WritableRingBuffer};
+use embassy_stm32::pac;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel;
@@ -48,9 +51,11 @@ use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline, with_timeout
 use gps_tag_drivers::bmi160::{AccelOdr, AccelRange, BMI160_ADDR, Bmi160};
 use gps_tag_drivers::board;
 use gps_tag_drivers::buzzer::Buzzer;
+use gps_tag_drivers::mixer::{self, Mixer, Wave};
 use gps_tag_drivers::modem::ModemPins;
 use gps_tag_drivers::st25dv::{self, DEFAULT_I2C_PASSWORD};
 use heapless::Vec;
+use static_cell::StaticCell;
 
 use {defmt_rtt as _, panic_probe as _};
 
@@ -149,10 +154,37 @@ static NFC_WAKE_READY: AtomicBool = AtomicBool::new(false);
 /// Why the EC21 last powered on (`PowerOn` as u8).
 static POWER_ON: AtomicU8 = AtomicU8::new(PowerOn::Start as u8);
 
+const _: () = assert!(MAX_VOICES == mixer::VOICES);
+
+/// One step of a tune: what sounds (voice 0 only, unless the tune is mixed)
+/// and for how long.
+#[derive(Clone, Copy)]
+struct Tone {
+    freqs: [u16; MAX_VOICES],
+    ms: u16,
+}
+
+impl Tone {
+    fn single(freq_hz: u16, ms: u16) -> Self {
+        let mut freqs = [0; MAX_VOICES];
+        freqs[0] = freq_hz;
+        Self { freqs, ms }
+    }
+
+    fn mixed(step: &ec21_link::Step) -> Self {
+        let mut freqs = [0; MAX_VOICES];
+        freqs[..step.freqs.len()].copy_from_slice(&step.freqs);
+        Self { freqs, ms: step.ms }
+    }
+}
+
 /// The tune the buzzer task plays; `generation` changes when it is replaced
 /// or stopped.
 struct Tune {
-    notes: Vec<Note, { ec21_link::MAX_TUNE_NOTES }>,
+    steps: Vec<Tone, MAX_TUNE_NOTES>,
+    /// `Some`: mixed (all voices, this waveform, on the ultrasonic carrier);
+    /// `None`: one voice as a plain PWM tone.
+    wave: Option<Wave>,
     repeat: u8,
     generation: u32,
     playing: bool,
@@ -160,25 +192,28 @@ struct Tune {
 
 impl Tune {
     const fn new() -> Self {
-        Self { notes: Vec::new(), repeat: 0, generation: 0, playing: false }
+        Self { steps: Vec::new(), wave: None, repeat: 0, generation: 0, playing: false }
     }
 }
 
-/// Replaces the tune (`append`: extends the one playing) and wakes the
-/// buzzer task.
-fn set_tune(notes: &[Note], repeat: u8, append: bool) -> Reply {
+/// Replaces the tune (`append`: extends the one playing, which must be of
+/// the same kind) and wakes the buzzer task.
+fn set_tune(steps: &[Tone], wave: Option<Wave>, repeat: u8, append: bool) -> Reply {
     let (r, new_tune) = TUNE.lock(|t| {
         let mut t = t.borrow_mut();
         let new_tune = !(append && t.playing);
         if new_tune {
-            t.notes.clear();
+            t.steps.clear();
+            t.wave = wave;
             t.repeat = repeat;
             t.generation = t.generation.wrapping_add(1);
+        } else if t.wave != wave {
+            return (Reply::Error(ErrorCode::BadRequest), false);
         }
-        if t.notes.extend_from_slice(notes).is_err() {
+        if t.steps.extend_from_slice(steps).is_err() {
             return (Reply::Error(ErrorCode::BadRequest), new_tune);
         }
-        t.playing = !t.notes.is_empty();
+        t.playing = !t.steps.is_empty();
         (Reply::Ok, new_tune)
     });
     // An append extends the tune being played; only a new tune (or a stop)
@@ -257,7 +292,7 @@ async fn main(spawner: Spawner) -> ! {
     LAST_REQUEST_MS.store(now_ms(), Ordering::Relaxed);
     spawner.spawn(power_task(b.modem_pins).unwrap());
     spawner.spawn(led_task(b.led).unwrap());
-    spawner.spawn(buzzer_task(b.buzzer).unwrap());
+    spawner.spawn(buzzer_task(b.buzzer, b.buzzer_dma).unwrap());
     spawner.spawn(rx_task(b.modem_rx).unwrap());
     spawner.spawn(tx_task(b.modem_tx).unwrap());
 
@@ -310,9 +345,21 @@ async fn execute(command: Command) -> Reply {
             LED.signal(mode);
             Reply::Ok
         }
-        Command::Beep { freq_hz, ms } => set_tune(&[Note { freq_hz, ms }], 0, false),
-        Command::Melody { notes, repeat, append } => set_tune(&notes, repeat, append),
-        Command::BuzzerStop => set_tune(&[], 0, false),
+        Command::Beep { freq_hz, ms } => set_tune(&[Tone::single(freq_hz, ms)], None, 0, false),
+        Command::Melody { notes, repeat, append } => {
+            let steps: Vec<Tone, MAX_NOTES> = notes.iter().map(|n| Tone::single(n.freq_hz, n.ms)).collect();
+            set_tune(&steps, None, repeat, append)
+        }
+        Command::Mix { steps, wave, repeat, append } => {
+            let steps: Vec<Tone, MAX_STEPS> = steps.iter().map(Tone::mixed).collect();
+            let wave = match wave {
+                LinkWave::Square => Wave::Square,
+                LinkWave::Triangle => Wave::Triangle,
+                LinkWave::Sine => Wave::Sine,
+            };
+            set_tune(&steps, Some(wave), repeat, append)
+        }
+        Command::BuzzerStop => set_tune(&[], None, 0, false),
         Command::Volume { percent } => {
             VOLUME.store(percent.min(100), Ordering::Relaxed);
             Reply::Ok
@@ -725,54 +772,215 @@ async fn led_task(mut led: Output<'static>) {
     }
 }
 
+/// Mixed tunes: the PWM carrier (ultrasonic), one sample per period.
+const SAMPLE_HZ: u32 = 40_000;
+/// Samples queued for the DMA: ~100 ms of slack for tasks that hold the
+/// executor (the bit-banged NFC bus).
+const RING: usize = 4096;
+const CHUNK: usize = 256;
+/// Fade at the edges of a mixed tune, where the duty moves between off and
+/// its centre (a step there would click): 10 ms.
+const FADE: u32 = SAMPLE_HZ / 100;
+
+/// Walks the current tune, with its repeats.
+struct Cursor {
+    generation: u32,
+    pass: u8,
+    i: usize,
+}
+
+impl Cursor {
+    /// The next step; `None` at the end; `Err` once the tune is replaced.
+    fn next(&mut self) -> Result<Option<Tone>, ()> {
+        TUNE.lock(|t| {
+            let mut t = t.borrow_mut();
+            if t.generation != self.generation {
+                return Err(());
+            }
+            if self.i >= t.steps.len() && self.pass < t.repeat && !t.steps.is_empty() {
+                self.pass += 1;
+                self.i = 0;
+            }
+            let step = t.steps.get(self.i).copied();
+            match step {
+                Some(_) => self.i += 1,
+                None => t.playing = false,
+            }
+            Ok(step)
+        })
+    }
+
+    fn started(&self) -> bool {
+        self.pass > 0 || self.i > 0
+    }
+}
+
+enum Played {
+    Done,
+    /// A new tune or a stop.
+    Interrupted,
+}
+
 #[embassy_executor::task]
-async fn buzzer_task(mut buzzer: Buzzer<'static, peripherals::TIM3>) {
+async fn buzzer_task(mut buzzer: Buzzer<'static, peripherals::TIM3>, mut dma: (DmaChannel<'static>, DmaRequest)) {
+    static SAMPLES: StaticCell<[u16; RING]> = StaticCell::new();
+    let samples = SAMPLES.init([0; RING]);
     loop {
         BUZZER.wait().await;
         // Play the current tune; a change (new tune, stop) interrupts it,
         // even mid-note, and starts over with the new one.
         'tune: loop {
-            let generation = TUNE.lock(|t| t.borrow().generation);
-            let mut pass = 0u8;
-            let mut i = 0;
-            loop {
-                let step = TUNE.lock(|t| {
-                    let mut t = t.borrow_mut();
-                    if t.generation != generation {
-                        return Err(());
+            let (generation, wave) = TUNE.lock(|t| {
+                let t = t.borrow();
+                (t.generation, t.wave)
+            });
+            let mut cursor = Cursor { generation, pass: 0, i: 0 };
+            let played = match wave {
+                None => play_tones(&mut buzzer, &mut cursor).await,
+                Some(wave) => play_mixed(&mut buzzer, &mut dma, samples, &mut cursor, wave).await,
+            };
+            match played {
+                Played::Interrupted => continue 'tune,
+                Played::Done => {
+                    buzzer.stop();
+                    if cursor.started() {
+                        send_event(Event::SoundDone);
                     }
-                    if i >= t.notes.len() && pass < t.repeat && !t.notes.is_empty() {
-                        pass += 1;
-                        i = 0;
-                    }
-                    let note = t.notes.get(i).copied();
-                    if note.is_none() {
-                        t.playing = false;
-                    }
-                    Ok(note)
-                });
-                match step {
-                    Err(()) => continue 'tune,
-                    Ok(None) => {
-                        buzzer.stop();
-                        if pass > 0 || i > 0 {
-                            send_event(Event::SoundDone);
-                        }
-                        break 'tune;
-                    }
-                    Ok(Some(n)) => {
-                        buzzer.set_duty(VOLUME.load(Ordering::Relaxed) / 2);
-                        let tone = buzzer.tone(u32::from(n.freq_hz), u64::from(n.ms));
-                        if let Either::Second(()) = select(tone, BUZZER.wait()).await {
-                            buzzer.stop();
-                            continue 'tune;
-                        }
-                        i += 1;
-                    }
+                    break 'tune;
                 }
             }
         }
     }
+}
+
+/// One voice, each step a plain PWM tone.
+async fn play_tones(buzzer: &mut Buzzer<'static, peripherals::TIM3>, cursor: &mut Cursor) -> Played {
+    loop {
+        match cursor.next() {
+            Err(()) => return Played::Interrupted,
+            Ok(None) => return Played::Done,
+            Ok(Some(t)) => {
+                buzzer.set_duty(VOLUME.load(Ordering::Relaxed) / 2);
+                let tone = buzzer.tone(u32::from(t.freqs[0]), u64::from(t.ms));
+                if let Either::Second(()) = select(tone, BUZZER.wait()).await {
+                    buzzer.stop();
+                    return Played::Interrupted;
+                }
+            }
+        }
+    }
+}
+
+/// Produces a mixed tune's samples: fade in, the steps, fade out, then a
+/// ring's worth of silence (so the music has fully played out of the DMA
+/// ring when the last of it is queued).
+struct MixSource<'c> {
+    mixer: Mixer,
+    cursor: &'c mut Cursor,
+    mid: u32,
+    /// Samples left in the current step.
+    left: u32,
+    /// Samples produced so far (for the fade in).
+    made: u32,
+    phase: MixPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixPhase {
+    Music,
+    FadeOut(u32),
+    Silence(usize),
+    Done,
+}
+
+impl MixSource<'_> {
+    fn fill(&mut self, out: &mut [u16]) -> Result<(), ()> {
+        let mut n = 0;
+        while n < out.len() {
+            match self.phase {
+                MixPhase::Music if self.left == 0 => match self.cursor.next()? {
+                    Some(t) => {
+                        self.mixer.set_voices(&t.freqs, VOLUME.load(Ordering::Relaxed));
+                        self.left = u32::from(t.ms) * (SAMPLE_HZ / 1000);
+                    }
+                    None => self.phase = MixPhase::FadeOut(FADE),
+                },
+                MixPhase::Music => {
+                    let k = (self.left as usize).min(out.len() - n);
+                    let block = &mut out[n..n + k];
+                    self.mixer.fill(block);
+                    for s in block {
+                        if self.made >= FADE {
+                            break;
+                        }
+                        *s = (u32::from(*s) * self.made / FADE) as u16;
+                        self.made += 1;
+                    }
+                    n += k;
+                    self.left -= k as u32;
+                }
+                MixPhase::FadeOut(0) => self.phase = MixPhase::Silence(RING),
+                MixPhase::FadeOut(k) => {
+                    out[n] = (self.mid * k / FADE) as u16;
+                    n += 1;
+                    self.phase = MixPhase::FadeOut(k - 1);
+                }
+                MixPhase::Silence(0) => self.phase = MixPhase::Done,
+                MixPhase::Silence(z) => {
+                    let k = z.min(out.len() - n);
+                    out[n..n + k].fill(0);
+                    n += k;
+                    self.phase = MixPhase::Silence(z - k);
+                }
+                MixPhase::Done => {
+                    out[n..].fill(0);
+                    n = out.len();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// All voices summed: TIM3 runs at the ultrasonic carrier and DMA on its
+/// update event writes the next duty sample into CCR1 each period.
+async fn play_mixed(
+    buzzer: &mut Buzzer<'static, peripherals::TIM3>,
+    dma: &mut (DmaChannel<'static>, DmaRequest),
+    samples: &mut [u16; RING],
+    cursor: &mut Cursor,
+    wave: Wave,
+) -> Played {
+    let top = buzzer.carrier(SAMPLE_HZ);
+    let mut src = MixSource { mixer: Mixer::new(SAMPLE_HZ, top, wave), cursor, mid: top / 2, left: 0, made: 0, phase: MixPhase::Music };
+    if src.fill(samples).is_err() {
+        return Played::Interrupted;
+    }
+    let ccr1 = pac::TIM3.ccr(0).as_ptr() as *mut u16;
+    // SAFETY: the DMA writes only TIM3's CCR1, from `samples`, and the ring
+    // (whose drop stops the DMA) does not outlive this function.
+    let mut ring = unsafe { WritableRingBuffer::new(dma.0.reborrow(), dma.1, ccr1, samples, TransferOptions::default()) };
+    ring.start();
+    pac::TIM3.dier().modify(|w| w.set_ude(true));
+    let mut chunk = [0u16; CHUNK];
+    let played = loop {
+        if src.phase == MixPhase::Done {
+            break Played::Done;
+        }
+        if src.fill(&mut chunk).is_err() {
+            break Played::Interrupted;
+        }
+        match select(ring.write_exact(&chunk), BUZZER.wait()).await {
+            Either::First(Ok(_)) => {}
+            // The ring resets itself: a glitch, then it plays on.
+            Either::First(Err(_)) => warn!("buzzer: sample underrun"),
+            Either::Second(()) => break Played::Interrupted,
+        }
+    };
+    pac::TIM3.dier().modify(|w| w.set_ude(false));
+    drop(ring);
+    buzzer.stop();
+    played
 }
 
 /// One motion guard check: its configuration and trip state.

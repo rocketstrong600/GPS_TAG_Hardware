@@ -37,7 +37,7 @@ use heapless::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on incompatible changes; exchanged in the hellos.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 /// Forwardable AT command the modem relays to Linux (one of the firmware's
 /// built-in names; custom names are rejected).
 pub const AT_COMMAND: &str = "+QFOTADL";
@@ -52,8 +52,13 @@ pub const MAX_PAYLOAD: usize = MAX_FRAME_CHARS / 4 * 3;
 pub const NFC_CHUNK: usize = 256;
 /// Notes per [`Command::Melody`] request.
 pub const MAX_NOTES: usize = 32;
-/// Notes the STM32 holds for one tune (sent in chunks of [`MAX_NOTES`]).
+/// Notes (or mixed steps) the STM32 holds for one tune (sent in chunks of
+/// [`MAX_NOTES`] or [`MAX_STEPS`]).
 pub const MAX_TUNE_NOTES: usize = 1024;
+/// Steps per [`Command::Mix`] request.
+pub const MAX_STEPS: usize = 16;
+/// Voices sounding at once in a mixed tune.
+pub const MAX_VOICES: usize = 4;
 /// Threshold levels per motion check.
 pub const MAX_LEVELS: usize = 4;
 
@@ -103,6 +108,29 @@ pub enum Command {
     PowerOff { delay_ms: u32, wake_on_nfc: bool },
     /// Cut power after the delay, then cold-boot the EC21.
     PowerCycle { delay_ms: u32 },
+    /// Like [`Command::Melody`], but each step sounds up to [`MAX_VOICES`]
+    /// tones at once: the buzzer runs as an ultrasonic PWM carrier whose
+    /// duty follows the sum of the voices.
+    Mix { steps: Vec<Step, MAX_STEPS>, wave: Wave, repeat: u8, append: bool },
+}
+
+/// One step of a mixed tune: the voices' frequencies (0 is a silent voice;
+/// a voice keeps its position, so its phase runs on across steps) and how
+/// long they sound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Step {
+    pub freqs: Vec<u16, MAX_VOICES>,
+    pub ms: u16,
+}
+
+/// Waveform of a mixed tune's voices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Wave {
+    Square,
+    Triangle,
+    Sine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,6 +503,18 @@ mod tests {
         assert_eq!(parse_down_response(&line[..n]), Some(msg));
         assert_eq!(parse_down_response(b"OK"), None);
         assert_eq!(parse_down_response(b"+QIND: SMS DONE"), None);
+    }
+
+    #[test]
+    fn largest_mix_request_fits() {
+        let step = Step { freqs: Vec::from_slice(&[u16::MAX; MAX_VOICES]).unwrap(), ms: u16::MAX };
+        let mut steps = Vec::new();
+        while steps.push(step.clone()).is_ok() {}
+        let msg = Down::Request { seq: 65535, command: Command::Mix { steps, wave: Wave::Sine, repeat: 255, append: true } };
+        let mut line = [0u8; 600];
+        let n = down_response(&msg, &mut line).unwrap();
+        assert!(n - b"+QFOTADL: ".len() <= MAX_FRAME_CHARS);
+        assert_eq!(parse_down_response(&line[..n]), Some(msg));
     }
 
     #[test]
