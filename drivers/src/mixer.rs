@@ -55,22 +55,21 @@ impl Mixer {
         Self { sample_hz, top: top as i32, wave, phase: [0; VOICES], inc: [0; VOICES], recip: [0; VOICES], scale: 0 }
     }
 
-    /// Sets the voices' frequencies (0: silent; extra entries are ignored).
-    /// The sounding voices share the full swing, so a chord is no louder
-    /// than one note; `volume` (0-100) scales it.
+    /// Sets the voices' frequencies, one entry per voice of the tune (0:
+    /// silent). Every voice of the tune gets the same share of the full
+    /// swing, whether or not the others are sounding, so the balance holds
+    /// (one voice resting does not make the others louder); `volume`
+    /// (0-100) scales it.
     pub fn set_voices(&mut self, freqs: &[u16], volume: u8) {
-        let mut sounding = 0;
         for v in 0..VOICES {
             let f = freqs.get(v).copied().unwrap_or(0);
             // Above Nyquist a voice would alias; leave it silent.
             let f = if u32::from(f) * 2 >= self.sample_hz { 0 } else { f };
             self.inc[v] = ((u64::from(f) << 32) / u64::from(self.sample_hz)) as u32;
             self.recip[v] = if self.inc[v] == 0 { 0 } else { ((1u64 << 47) / u64::from(self.inc[v])).min(u64::from(u32::MAX)) as u32 };
-            if f != 0 {
-                sounding += 1;
-            }
         }
-        self.scale = if sounding == 0 { 0 } else { self.top / 2 * i32::from(volume.min(100)) / 100 / sounding };
+        let voices = freqs.len().clamp(1, VOICES) as i32;
+        self.scale = self.top / 2 * i32::from(volume.min(100)) / 100 / voices;
     }
 
     /// Fills `out` with the next samples.

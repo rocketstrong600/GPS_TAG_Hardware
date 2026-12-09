@@ -187,6 +187,8 @@ struct Tune {
     /// in .bss rather than taking its size in flash as well.)
     mixed: bool,
     wave: Wave,
+    /// Voices of a mixed tune (they share the volume equally).
+    voices: u8,
     repeat: u8,
     generation: u32,
     playing: bool,
@@ -194,13 +196,13 @@ struct Tune {
 
 impl Tune {
     const fn new() -> Self {
-        Self { steps: Vec::new(), mixed: false, wave: Wave::Square, repeat: 0, generation: 0, playing: false }
+        Self { steps: Vec::new(), mixed: false, wave: Wave::Square, voices: 1, repeat: 0, generation: 0, playing: false }
     }
 }
 
 /// Replaces the tune (`append`: extends the one playing, which must be of
 /// the same kind) and wakes the buzzer task.
-fn set_tune(steps: &[Tone], wave: Option<Wave>, repeat: u8, append: bool) -> Reply {
+fn set_tune(steps: &[Tone], wave: Option<Wave>, voices: u8, repeat: u8, append: bool) -> Reply {
     let (r, new_tune) = TUNE.lock(|t| {
         let mut t = t.borrow_mut();
         let new_tune = !(append && t.playing);
@@ -208,10 +210,13 @@ fn set_tune(steps: &[Tone], wave: Option<Wave>, repeat: u8, append: bool) -> Rep
             t.steps.clear();
             t.mixed = wave.is_some();
             t.wave = wave.unwrap_or(Wave::Square);
+            t.voices = voices;
             t.repeat = repeat;
             t.generation = t.generation.wrapping_add(1);
         } else if t.mixed.then_some(t.wave) != wave {
             return (Reply::Error(ErrorCode::BadRequest), false);
+        } else {
+            t.voices = t.voices.max(voices);
         }
         if t.steps.extend_from_slice(steps).is_err() {
             return (Reply::Error(ErrorCode::BadRequest), new_tune);
@@ -348,21 +353,22 @@ async fn execute(command: Command) -> Reply {
             LED.signal(mode);
             Reply::Ok
         }
-        Command::Beep { freq_hz, ms } => set_tune(&[Tone::single(freq_hz, ms)], None, 0, false),
+        Command::Beep { freq_hz, ms } => set_tune(&[Tone::single(freq_hz, ms)], None, 1, 0, false),
         Command::Melody { notes, repeat, append } => {
             let steps: Vec<Tone, MAX_NOTES> = notes.iter().map(|n| Tone::single(n.freq_hz, n.ms)).collect();
-            set_tune(&steps, None, repeat, append)
+            set_tune(&steps, None, 1, repeat, append)
         }
         Command::Mix { steps, wave, repeat, append } => {
+            let voices = steps.iter().map(|s| s.freqs.len()).max().unwrap_or(1) as u8;
             let steps: Vec<Tone, MAX_STEPS> = steps.iter().map(Tone::mixed).collect();
             let wave = match wave {
                 LinkWave::Square => Wave::Square,
                 LinkWave::Triangle => Wave::Triangle,
                 LinkWave::Sine => Wave::Sine,
             };
-            set_tune(&steps, Some(wave), repeat, append)
+            set_tune(&steps, Some(wave), voices, repeat, append)
         }
-        Command::BuzzerStop => set_tune(&[], None, 0, false),
+        Command::BuzzerStop => set_tune(&[], None, 1, 0, false),
         Command::Volume { percent } => {
             VOLUME.store(percent.min(100), Ordering::Relaxed);
             Reply::Ok
@@ -790,6 +796,8 @@ struct Cursor {
     generation: u32,
     pass: u8,
     i: usize,
+    /// The tune's voice count, as of the last step.
+    voices: usize,
 }
 
 impl Cursor {
@@ -805,6 +813,7 @@ impl Cursor {
                 self.i = 0;
             }
             let step = t.steps.get(self.i).copied();
+            self.voices = usize::from(t.voices).clamp(1, MAX_VOICES);
             match step {
                 Some(_) => self.i += 1,
                 None => t.playing = false,
@@ -837,7 +846,7 @@ async fn buzzer_task(mut buzzer: Buzzer<'static, peripherals::TIM3>, mut dma: (D
                 let t = t.borrow();
                 (t.generation, t.mixed.then_some(t.wave))
             });
-            let mut cursor = Cursor { generation, pass: 0, i: 0 };
+            let mut cursor = Cursor { generation, pass: 0, i: 0, voices: 1 };
             let played = match wave {
                 None => play_tones(&mut buzzer, &mut cursor).await,
                 Some(wave) => play_mixed(&mut buzzer, &mut dma, samples, &mut cursor, wave).await,
@@ -903,7 +912,7 @@ impl MixSource<'_> {
             match self.phase {
                 MixPhase::Music if self.left == 0 => match self.cursor.next()? {
                     Some(t) => {
-                        self.mixer.set_voices(&t.freqs, VOLUME.load(Ordering::Relaxed));
+                        self.mixer.set_voices(&t.freqs[..self.cursor.voices], VOLUME.load(Ordering::Relaxed));
                         self.left = u32::from(t.ms) * (SAMPLE_HZ / 1000);
                     }
                     None => self.phase = MixPhase::FadeOut(FADE),
