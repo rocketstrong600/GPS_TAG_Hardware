@@ -53,7 +53,7 @@ pub const NFC_CHUNK: usize = 256;
 /// Notes per [`Command::Melody`] request.
 pub const MAX_NOTES: usize = 32;
 /// Notes the STM32 holds for one tune (sent in chunks of [`MAX_NOTES`]).
-pub const MAX_TUNE_NOTES: usize = 128;
+pub const MAX_TUNE_NOTES: usize = 1024;
 /// Threshold levels per motion check.
 pub const MAX_LEVELS: usize = 4;
 
