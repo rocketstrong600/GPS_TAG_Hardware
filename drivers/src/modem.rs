@@ -101,13 +101,13 @@ impl ModemPins {
 
         Timer::after_millis(400).await;
 
-        self.ap_ready.set_high();
+        //self.ap_ready.set_high();
         self.wake.set_high();
         self.batt.set_high();
         Timer::after_millis(250).await;
 
         self.pwr_key.set_high();
-        Timer::after_millis(750).await;
+        Timer::after_millis(600).await;
         self.pwr_key.set_low();
     }
 

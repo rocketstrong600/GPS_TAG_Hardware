@@ -29,15 +29,15 @@ async fn main(spawner: Spawner) -> ! {
     let mut b = board::init();
     board::spawn_debug_keepalive(&spawner);
 
-    info!("Ensuring EC21-AU power + hardware RESET_N reboot and starting passive 115200 bps UART -> RTT bridge...");
+    info!(
+        "Ensuring EC21-AU power + hardware RESET_N reboot and starting passive 115200 bps UART -> RTT bridge..."
+    );
     // 1) Turn VBAT on and pulse PWRKEY (turns an OFF module ON).
     // 2) Wait 1 s for PM8019 PON, then pulse hardware RESET_N for 300 ms so an already-ON
     //    or wedged module cleanly cold-reboots even with USB VBUS connected.
+    Timer::after_millis(1000).await;
     b.modem_pins.power_on().await;
     Timer::after_millis(1000).await;
-    b.modem_pins.reset.set_high();
-    Timer::after_millis(300).await;
-    b.modem_pins.reset.set_low();
     info!("EC21-AU VBAT + UART level-shifter active; streaming RX lines:");
 
     let mut line = [0u8; 160];
